@@ -1,6 +1,6 @@
 {
   "id": "emby",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "name": "MyEmby",
   "label": "我的 Emby",
   "aliases": [
@@ -29,7 +29,8 @@
     "search",
     "suggest",
     "ai_search",
-    "setup"
+    "setup",
+    "danmaku"
   ],
   "channels": [
     {
@@ -201,8 +202,12 @@
   ],
   "setup": {
     "title": "连接 Emby 服务器",
-    "hint": "填服务器地址与 Emby 账号，点「连接」。留空账号密码则走 Emby 快速连接：先在网页端授权，再点一次「连接」。",
+    "hint": "填服务器地址与 Emby 账号。密码只用于换取令牌，不会写进本机；令牌用系统级加密保存。",
     "submitLabel": "连接",
+    "secretKeys": [
+      "token",
+      "qcSecret"
+    ],
     "fields": [
       {
         "key": "server",
@@ -220,13 +225,19 @@
         "key": "password",
         "label": "密码",
         "kind": "password",
-        "placeholder": "Emby 密码"
+        "placeholder": "只用于登录，不会保存"
       },
       {
         "key": "apiKey",
         "label": "API 密钥（可选）",
         "kind": "password",
         "placeholder": "填了就优先用密钥登录"
+      },
+      {
+        "key": "danmaku",
+        "label": "弹幕源（可选）",
+        "placeholder": "https://dm.example.com/654321",
+        "hint": "danmu_api 地址；留空则播放页不加载弹幕"
       }
     ]
   },

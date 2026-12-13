@@ -18,16 +18,18 @@ import type {
   WorkDetail,
 } from "../../types/mydouyin-plugin";
 
-const USER_AGENT = "MyEmby/0.2.0";
+const USER_AGENT = "MyEmby/0.4.0";
 const CLIENT_NAME = "MyDouyin";
-const DEVICE_ID = "mydouyin-emby-0.2.0";
-const VERSION = "0.2.0";
+const DEVICE_ID = "mydouyin-emby-0.4.0";
+const VERSION = "0.4.0";
 const API_TIMEOUT_MS = 12000;
 const IMAGE_WIDTH = 480;
 const MAX_LIMIT = 60;
 const MAX_EPISODES = 2000;
 const VIEWS_TTL_MS = 5 * 60 * 1000;
-const MAX_LIBRARY_CHANNELS = 8;
+const MAX_LIBRARY_CHANNELS = 40;
+const COUNT_TTL_MS = 10 * 60 * 1000;
+const COUNT_PREFETCH_MAX = 14;
 const SETUP_SERVER = "server";
 const SETUP_USERNAME = "username";
 const SETUP_PASSWORD = "password";
@@ -38,10 +40,11 @@ const SETUP_USER_NAME = "userName";
 const SETUP_SERVER_NAME = "serverName";
 const SETUP_QC_SECRET = "qcSecret";
 const SETUP_QC_CODE = "qcCode";
+const SETUP_DANMAKU = "danmaku";
 
 const ITEM_FIELDS =
   "Overview,ProductionYear,Genres,CommunityRating,OfficialRating,RunTimeTicks,DateCreated," +
-  "ChildCount,RecursiveItemCount,PrimaryImageAspectRatio,ProviderIds,MediaSources,People,Studios";
+  "ChildCount,RecursiveItemCount,PrimaryImageAspectRatio,ProviderIds,MediaSources,People,Studios,Path";
 
 interface EmbyUserData {
   Played?: boolean;
@@ -108,6 +111,7 @@ interface EmbyItem {
   ChildCount?: number;
   People?: EmbyPerson[];
   MediaSources?: EmbyMediaSource[];
+  Path?: string;
 }
 
 interface EmbyPage {
@@ -314,7 +318,14 @@ function connectHint(): string {
 async function ensureAuth(): Promise<EmbyAuth> {
   const values = setupValues();
   const ready = authFromSetup(values);
-  if (ready) return ready;
+  if (ready) {
+    // A file written by an older build still carries the password; the token is
+    // enough, so drop it on the first run that has one.
+    if (text(values[SETUP_PASSWORD]) || text(values[SETUP_API_KEY])) {
+      saveSetup({ [SETUP_PASSWORD]: "", [SETUP_API_KEY]: "" });
+    }
+    return ready;
+  }
   const server = normalizeServer(values[SETUP_SERVER] || "");
   if (!server) throw new Error(connectHint());
   const apiKey = text(values[SETUP_API_KEY]);
@@ -557,6 +568,75 @@ function itemKind(item: EmbyItem): string {
   return "movie";
 }
 
+// --- episode counts -------------------------------------------------------
+// Emby only fills RecursiveItemCount when it feels like it (this one returns it
+// for series but zero for /Views), so any card without a count asks the server
+// for the real total once and remembers it.
+interface CountEntry {
+  total: number;
+  at: number;
+}
+
+const countCache = new Map<string, CountEntry>();
+
+function cachedCount(itemId: string): number {
+  const hit = countCache.get(itemId);
+  if (!hit) return 0;
+  if (host.nowMillis() - hit.at > COUNT_TTL_MS) {
+    countCache.delete(itemId);
+    return 0;
+  }
+  return hit.total;
+}
+
+function rememberCount(itemId: string, total: number): void {
+  if (!itemId) return;
+  countCache.set(itemId, { total, at: host.nowMillis() });
+}
+
+async function countEpisodes(auth: EmbyAuth, parentId: string, recursive: boolean): Promise<number> {
+  try {
+    const page = await apiJSON<EmbyPage>(
+      auth,
+      "/Users/" + encodeURIComponent(auth.userId) + "/Items",
+      {
+        ParentId: parentId,
+        Recursive: recursive ? "true" : "false",
+        IncludeItemTypes: "Episode",
+        Limit: 1,
+        Fields: "Path",
+      },
+      "GET"
+    );
+    const total = Number(page.TotalRecordCount || 0);
+    if (total > 0) rememberCount(parentId, total);
+    return total;
+  } catch (err) {
+    return 0;
+  }
+}
+
+// prefetchCounts fills the cache for series/season cards that came back without
+// a count, a handful in parallel so 首页 stays inside the hook timeout.
+async function prefetchCounts(auth: EmbyAuth, items: EmbyItem[]): Promise<void> {
+  const missing: EmbyItem[] = [];
+  for (const item of items) {
+    const type = text(item.Type).toLowerCase();
+    if (type !== "series" && type !== "season") continue;
+    if ((item.RecursiveItemCount || 0) > 0) {
+      rememberCount(item.Id, item.RecursiveItemCount || 0);
+      continue;
+    }
+    if (cachedCount(item.Id) > 0) continue;
+    missing.push(item);
+    if (missing.length >= COUNT_PREFETCH_MAX) break;
+  }
+  if (missing.length === 0) return;
+  await Promise.all(
+    missing.map((item) => countEpisodes(auth, item.Id, text(item.Type).toLowerCase() === "series"))
+  );
+}
+
 function runtimeText(ticks?: number): string {
   const minutes = Math.round((ticks || 0) / 600000000);
   if (minutes <= 0) return "";
@@ -566,9 +646,40 @@ function runtimeText(ticks?: number): string {
   return rest > 0 ? String(hours) + " 小时 " + String(rest) + " 分" : String(hours) + " 小时";
 }
 
+// episodeNumbers reads SxxEyy out of the server's fields, and when a library was
+// never scraped properly it falls back to the file name, which still carries it.
+function episodeNumbers(item: EmbyItem): { season: number; number: number } {
+  let season = item.ParentIndexNumber || 0;
+  let number = item.IndexNumber || 0;
+  if (season > 0 && number > 0) return { season, number };
+  const sources = [text(item.Path), text(item.Name)];
+  for (const raw of sources) {
+    if (!raw) continue;
+    const base = raw.replace(/\\/g, "/").split("/").pop() || raw;
+    const se = /(?:^|[^a-z0-9])s(\d{1,2})[ ._-]*e(\d{1,4})/i.exec(base);
+    if (se) {
+      if (!season) season = Number(se[1]) || 0;
+      if (!number) number = Number(se[2]) || 0;
+    }
+    if (!number) {
+      const ep = /(?:^|[^a-z0-9])(?:ep|e)(\d{1,4})(?:[^0-9]|$)/i.exec(base);
+      if (ep) number = Number(ep[1]) || 0;
+    }
+    if (!number) {
+      const cn = /第\s*(\d{1,4})\s*[集话話]/.exec(base);
+      if (cn) number = Number(cn[1]) || 0;
+    }
+    if (!season) {
+      const sn = /第\s*(\d{1,2})\s*季/.exec(base);
+      if (sn) season = Number(sn[1]) || 0;
+    }
+    if (season > 0 && number > 0) break;
+  }
+  return { season, number };
+}
+
 function episodeBadge(item: EmbyItem): string {
-  const season = item.ParentIndexNumber || 0;
-  const number = item.IndexNumber || 0;
+  const { season, number } = episodeNumbers(item);
   if (season > 0 && number > 0) return "S" + pad2(season) + "E" + pad2(number);
   if (number > 0) return "第 " + String(number) + " 集";
   return "";
@@ -597,8 +708,12 @@ function itemToCard(auth: EmbyAuth, item: EmbyItem): CatalogCard {
   const type = text(item.Type).toLowerCase();
   const remarks: string[] = [];
   if (type === "series") {
-    const count = item.RecursiveItemCount || item.ChildCount || 0;
-    if (count > 0) remarks.push("共 " + String(count) + " 集");
+    const count = item.RecursiveItemCount || cachedCount(item.Id) || 0;
+    if (count > 0) {
+      remarks.push("共 " + String(count) + " 集");
+    }
+    const seasons = item.ChildCount || 0;
+    if (seasons > 1) remarks.push(String(seasons) + " 季");
   } else if (type === "boxset") {
     const count = item.RecursiveItemCount || item.ChildCount || 0;
     if (count > 0) remarks.push(String(count) + " 部");
@@ -815,9 +930,14 @@ function containerKind(container: string): string {
   return "mp4";
 }
 
-function qualitySuffix(source: EmbyMediaSource): string {
+interface QualityInfo {
+  short: string; // 4K / 1080P / 720P / SD, what a line pill shows
+  detail: string; // 1920×1080 · HEVC · 8.0 Mbps, kept for the tooltip/quality
+}
+
+function qualityOf(source: EmbyMediaSource | null): QualityInfo {
+  if (!source) return { short: "", detail: "" };
   const streams = source.MediaStreams || [];
-  const parts: string[] = [];
   let width = 0;
   let height = 0;
   let codec = "";
@@ -830,10 +950,16 @@ function qualitySuffix(source: EmbyMediaSource): string {
     if (!bitrate) bitrate = stream.BitRate || 0;
     break;
   }
-  if (width > 0 && height > 0) parts.push(String(width) + "×" + String(height));
-  if (codec) parts.push(codec.toUpperCase());
-  if (bitrate > 0) parts.push((bitrate / 1000000).toFixed(1) + " Mbps");
-  return parts.join(" · ");
+  let short = "";
+  if (height >= 2000 || width >= 3800) short = "4K";
+  else if (height >= 1000 || width >= 1900) short = "1080P";
+  else if (height >= 700 || width >= 1200) short = "720P";
+  else if (height > 0 || width > 0) short = "SD";
+  const detail: string[] = [];
+  if (width > 0 && height > 0) detail.push(String(width) + "×" + String(height));
+  if (codec) detail.push(codec.toUpperCase());
+  if (bitrate > 0) detail.push((bitrate / 1000000).toFixed(1) + " Mbps");
+  return { short, detail: detail.join(" · ") };
 }
 
 function staticStreamURL(auth: EmbyAuth, itemId: string, sourceId: string): string {
@@ -871,6 +997,7 @@ function buildLines(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse |
   const sources = info && info.MediaSources ? info.MediaSources : [];
   const lines: LineOption[] = [];
   const used = new Set<string>();
+  const multi = sources.length > 1;
 
   const pushSource = (source: EmbyMediaSource | null, index: number) => {
     const sourceId = source ? text(source.Id) : "";
@@ -880,18 +1007,21 @@ function buildLines(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse |
         : staticStreamURL(auth, itemId, sourceId);
     if (!url || used.has(url)) return;
     used.add(url);
-    const quality = source ? qualitySuffix(source) : "";
+    const quality = qualityOf(source);
     const provider = index === 0 ? "direct" : "direct-" + String(index + 1);
-    const sourceName = source && sources.length > 1 ? text(source.Name) : "";
+    // A pill is 25px tall: 原片 · 1080P reads, 原片直连 · 1920×1080 · HEVC · 8.0 Mbps does not.
+    const label = multi
+      ? ["原片 " + String(index + 1), quality.short].filter((part) => part.length > 0).join(" · ")
+      : ["原片", quality.short].filter((part) => part.length > 0).join(" · ");
     lines.push({
       id: provider,
       provider_id: provider,
-      label: ["原片直连", sourceName, quality].filter((part) => part.length > 0).join(" · "),
+      label,
       url,
       url_kind: containerKind(source ? text(source.Container) : ""),
       resolve_required: false,
       preference_weight: 100 - index,
-      quality,
+      quality: quality.detail,
     });
   };
 
@@ -907,15 +1037,16 @@ function buildLines(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse |
     const url = withToken(absoluteURL(auth.server, transcode), auth.token);
     if (!url || used.has(url)) continue;
     used.add(url);
+    const quality = qualityOf(source);
     lines.push({
       id: "transcode",
       provider_id: "transcode",
-      label: "服务器转码 · HLS",
+      label: ["转码", quality.short || "HLS"].join(" · "),
       url,
       url_kind: "m3u8",
       resolve_required: false,
       preference_weight: 40,
-      quality: "HLS",
+      quality: ["HLS", quality.short].filter((part) => part.length > 0).join(" · "),
     });
     break;
   }
@@ -965,6 +1096,8 @@ function statusFilters(): FilterGroup {
 function staticChannels(): ChannelSpec[] {
   return [
     { id: "home", title: "首页", kind: "shelves" },
+    { id: "series_all", title: "剧集", kind: "grid", filters: [statusFilters(), sortFilters()] },
+    { id: "movies_all", title: "电影", kind: "grid", filters: [statusFilters(), sortFilters()] },
     { id: "library", title: "全部影片", kind: "grid", filters: [statusFilters(), sortFilters()] },
     { id: "favorites", title: "我的收藏", kind: "grid", filters: [sortFilters()] },
   ];
@@ -979,6 +1112,21 @@ function libraryChannel(view: EmbyView, genres: string[]): ChannelSpec {
   }
   filters.push(sortFilters());
   return { id: "lib_" + view.Id, title: text(view.Name) || "媒体库", kind: "grid", filters };
+}
+
+// libraryRank puts 剧集 libraries first: a TV library saved after nine movie
+// libraries must not fall off the end of the channel strip.
+function libraryRank(view: EmbyView): number {
+  switch (text(view.CollectionType).toLowerCase()) {
+    case "tvshows":
+      return 0;
+    case "mixed":
+      return 1;
+    case "boxsets":
+      return 3;
+    default:
+      return 2;
+  }
 }
 
 async function dynamicChannels(): Promise<ChannelSpec[]> {
@@ -999,7 +1147,16 @@ async function dynamicChannels(): Promise<ChannelSpec[]> {
       usable.push(view);
       if (usable.length >= MAX_LIBRARY_CHANNELS) break;
     }
+    usable.sort((a, b) => {
+      const rank = libraryRank(a) - libraryRank(b);
+      if (rank !== 0) return rank;
+      return text(a.Name).localeCompare(text(b.Name), "zh-Hans-CN");
+    });
     const channels: ChannelSpec[] = [{ id: "home", title: "首页", kind: "shelves" }];
+    const hasSeries = usable.some((view) => text(view.CollectionType).toLowerCase() === "tvshows");
+    const hasMovies = usable.some((view) => text(view.CollectionType).toLowerCase() === "movies");
+    if (hasSeries) channels.push({ id: "series_all", title: "全部剧集", kind: "grid", filters: [statusFilters(), sortFilters()] });
+    if (hasMovies) channels.push({ id: "movies_all", title: "全部电影", kind: "grid", filters: [statusFilters(), sortFilters()] });
     const genreLists = await Promise.all(usable.map((view) => listGenres(auth, view.Id)));
     for (let i = 0; i < usable.length; i++) {
       channels.push(libraryChannel(usable[i], genreLists[i]));
@@ -1037,8 +1194,10 @@ export async function connect(values: Record<string, string>): Promise<void> {
   saveSetup({
     [SETUP_SERVER]: server,
     [SETUP_USERNAME]: username,
-    [SETUP_PASSWORD]: password,
-    [SETUP_API_KEY]: apiKey,
+    // The access token is the session; the password itself is never written
+    // back, so a stolen setup file cannot be replayed against the account.
+    [SETUP_PASSWORD]: "",
+    [SETUP_API_KEY]: "",
     [SETUP_TOKEN]: auth.token,
     [SETUP_USER_ID]: auth.userId,
     [SETUP_USER_NAME]: auth.userName,
@@ -1205,12 +1364,14 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
   const sections: FeedSection[] = [];
   for (const result of results) {
     if (result.items.length === 0) continue;
+    const shown = result.items.slice(0, 16);
+    await prefetchCounts(auth, shown);
     sections.push({
       id: result.shelf.id,
       type: "emby_shelf",
       title: result.shelf.title,
       subtitle: result.shelf.subtitle,
-      cards: result.items.slice(0, 16).map((item) => episodeCard(auth, item)),
+      cards: shown.map((item) => episodeCard(auth, item)),
     });
   }
   if (sections.length === 0 && firstError) throw firstError;
@@ -1297,6 +1458,10 @@ export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
   let includeTypes = includeTypesFor(text(filters.kind));
   if (channel.indexOf("lib_") === 0) {
     parentId = channel.slice(4);
+  } else if (channel === "series_all") {
+    includeTypes = ["Series"];
+  } else if (channel === "movies_all") {
+    includeTypes = ["Movie"];
   } else if (channel === "favorites") {
     includeTypes = ["Movie", "Series", "BoxSet"];
   }
@@ -1317,6 +1482,7 @@ export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
     startIndex: start,
     limit,
   });
+  await prefetchCounts(auth, result.Items || []);
   const cards = (result.Items || []).map((item) => itemToCard(auth, item));
   return { cards, page, has_more: start + cards.length < (result.TotalRecordCount || 0) };
 }
@@ -1360,11 +1526,12 @@ export async function detail(variantID: string): Promise<WorkDetail> {
   const variants: SeasonVariant[] = [];
 
   if (type === "series") {
-    total = item.RecursiveItemCount || item.ChildCount || 0;
+    total = item.RecursiveItemCount || cachedCount(item.Id) || (await countEpisodes(auth, item.Id, true));
     current = total;
     const seasons = await listSeasons(auth, item.Id);
+    await prefetchCounts(auth, seasons);
     for (const season of seasons) {
-      const count = season.RecursiveItemCount || season.ChildCount || 0;
+      const count = season.RecursiveItemCount || cachedCount(season.Id) || 0;
       variants.push({
         id: "season|" + item.Id + "|" + season.Id,
         title: text(season.Name) || "第 " + String(season.IndexNumber || 1) + " 季",
@@ -1399,6 +1566,9 @@ export async function detail(variantID: string): Promise<WorkDetail> {
   if (!progress && total > 0 && (type === "series" || type === "boxset")) {
     progress = "共 " + String(total) + (type === "boxset" ? " 部" : " 集");
   }
+  if (type === "series" && variants.length > 1) {
+    progress = progress + " · " + String(variants.length) + " 季";
+  }
   if (!progress && item.UserData && item.UserData.Played) progress = "已看完";
 
   return {
@@ -1412,8 +1582,9 @@ export async function detail(variantID: string): Promise<WorkDetail> {
 }
 
 function toEpisodeItem(item: EmbyItem, seriesId: string, index: number): EpisodeItem {
-  const season = item.ParentIndexNumber || 0;
-  const number = item.IndexNumber || index + 1;
+  const parsed = episodeNumbers(item);
+  const season = parsed.season;
+  const number = parsed.number || index + 1;
   const parts: string[] = [];
   if (season > 0) parts.push("S" + pad2(season));
   if (number > 0) parts.push("E" + pad2(number));
@@ -1435,7 +1606,20 @@ async function collectEpisodes(auth: EmbyAuth, ref: VariantRef): Promise<Episode
   const item = await getItem(auth, ref.itemId);
   const type = text(item.Type).toLowerCase();
   if (type === "series") {
-    const list = await listEpisodes(auth, item.Id, "");
+    let list = await listEpisodes(auth, item.Id, "");
+    if (list.length === 0) {
+      // Some libraries only answer the generic item query for their episodes.
+      const page = await queryItems(auth, {
+        parentId: item.Id,
+        recursive: true,
+        includeTypes: ["Episode"],
+        sortBy: "ParentIndexNumber,IndexNumber",
+        sortOrder: "Ascending",
+        limit: MAX_EPISODES,
+      });
+      list = page.Items || [];
+    }
+    rememberCount(item.Id, list.length);
     return list.map((entry, index) => toEpisodeItem(entry, item.Id, index));
   }
   if (type === "boxset") {
@@ -1667,6 +1851,174 @@ export async function aiSearch(prompt: string, emitDelta?: (chunk: string) => vo
   return { answer, cards: cards.slice(0, 12) };
 }
 
-export async function danmaku(_episodeID: string): Promise<Array<{ time_ms: number; text: string; color: number; mode: number }>> {
-  return [];
+// --- danmaku -------------------------------------------------------------
+// An Emby library carries no bullet comments, so they come from a danmu_api
+// server: the same aggregator the desktop 弹幕源 uses. The address is one
+// optional field of the connection form; unset means no danmaku, not an error.
+
+interface DanmuMatch {
+  episodeId?: number;
+  animeId?: number;
+  animeTitle?: string;
+  episodeTitle?: string;
+}
+
+interface DanmuComment {
+  p?: string;
+  m?: string;
+}
+
+interface DanmuCommentResponse {
+  count?: number;
+  comments?: DanmuComment[];
+}
+
+const danmuEpisodeCache = new Map<string, number>();
+
+function danmakuBase(): string {
+  return text(setupValues()[SETUP_DANMAKU]).replace(/\/+$/, "");
+}
+
+async function danmuRequest<T>(
+  base: string,
+  path: string,
+  params: Record<string, string | number | boolean | undefined>,
+  method: string,
+  body: unknown,
+  timeoutMs: number
+): Promise<T> {
+  const url = base + path + buildQuery(params || {});
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "User-Agent": USER_AGENT,
+  };
+  const init: RequestInit = { method, headers };
+  if (body !== undefined && body !== null) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  init.signal = ac.signal;
+  try {
+    const resp = await fetch(url, init);
+    if (!resp.ok) throw new Error("弹幕源 HTTP " + resp.status);
+    return (await resp.json()) as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function danmakuFileName(seriesName: string, season: number, number: number): string {
+  const name = seriesName || "episode";
+  if (season > 0 && number > 0) return name + " S" + pad2(season) + "E" + pad2(number);
+  if (number > 0) return name + " 第" + String(number) + "集";
+  return name;
+}
+
+async function matchDanmakuEpisode(base: string, fileName: string, seriesName: string, number: number): Promise<number> {
+  const key = fileName.toLowerCase();
+  const cached = danmuEpisodeCache.get(key);
+  if (cached) return cached;
+
+  // danmu_api's own matcher first: it understands release names.
+  try {
+    const matched = await danmuRequest<{ isMatched?: boolean; matches?: DanmuMatch[] }>(
+      base,
+      "/api/v2/match",
+      {},
+      "POST",
+      { fileName },
+      8000
+    );
+    for (const m of matched.matches || []) {
+      if ((m.episodeId || 0) > 0) {
+        danmuEpisodeCache.set(key, m.episodeId || 0);
+        return m.episodeId || 0;
+      }
+    }
+  } catch (err) {
+    // Fall through to the search endpoint.
+  }
+
+  const searched = await danmuRequest<{
+    animes?: Array<{ animeTitle?: string; episodes?: Array<{ episodeId?: number; episodeTitle?: string }> }>;
+  }>(base, "/api/v2/search/episodes", { anime: seriesName, episode: String(number) }, "GET", null, 8000);
+
+  for (const anime of searched.animes || []) {
+    const episodes = anime.episodes || [];
+    for (const ep of episodes) {
+      const title = text(ep.episodeTitle);
+      const hit = number > 0 && new RegExp("(^|[^0-9])" + String(number) + "([^0-9]|$)").test(title);
+      if (hit || episodes.length === 1) {
+        const id = ep.episodeId || 0;
+        if (id > 0) {
+          danmuEpisodeCache.set(key, id);
+          return id;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+export async function danmaku(episodeID: string): Promise<Array<{ time_ms: number; text: string; color: number; mode: number }>> {
+  const base = danmakuBase();
+  if (!base) return [];
+  const auth = await ensureAuth();
+  const itemId = text(episodeID);
+  if (!itemId) return [];
+
+  let item: EmbyItem;
+  try {
+    item = await getItem(auth, itemId);
+  } catch (err) {
+    return [];
+  }
+  const numbers = episodeNumbers(item);
+  const seriesName = text(item.SeriesName) || text(item.Name);
+  const number = numbers.number;
+  const fileName = danmakuFileName(seriesName, numbers.season, number);
+
+  let episodeId = 0;
+  try {
+    episodeId = await matchDanmakuEpisode(base, fileName, seriesName, number);
+  } catch (err) {
+    return [];
+  }
+  if (!episodeId) return [];
+
+  let payload: DanmuCommentResponse = {};
+  try {
+    payload = await danmuRequest<DanmuCommentResponse>(
+      base,
+      "/api/v2/comment/" + String(episodeId),
+      { withRelated: "true", chConvert: "1" },
+      "GET",
+      null,
+      15000
+    );
+  } catch (err) {
+    return [];
+  }
+
+  const out: Array<{ time_ms: number; text: string; color: number; mode: number }> = [];
+  for (const comment of payload.comments || []) {
+    const body = text(comment.m);
+    if (!body) continue;
+    const parts = text(comment.p).split(",");
+    if (parts.length < 3) continue;
+    const seconds = Number(parts[0]);
+    const mode = Number(parts[1]) || 1;
+    const color = Number(parts[2]) || 0xffffff;
+    if (!isFinite(seconds) || seconds < 0) continue;
+    out.push({
+      time_ms: Math.round(seconds * 1000),
+      text: body,
+      color: isFinite(color) ? color : 0xffffff,
+      mode: mode === 4 || mode === 5 ? mode : 1,
+    });
+    if (out.length >= 8000) break;
+  }
+  return out;
 }

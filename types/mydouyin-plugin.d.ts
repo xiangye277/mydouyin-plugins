@@ -46,6 +46,8 @@ export interface SetupField {
 	hint?: string;
 	kind?: "text" | "password";
 	required?: boolean;
+	/** Sealed at rest (DPAPI on Windows); never stored in clear text. */
+	secret?: boolean;
 }
 
 export interface SetupSpec {
@@ -53,6 +55,8 @@ export interface SetupSpec {
 	hint?: string;
 	submitLabel?: string;
 	fields: SetupField[];
+	/** Derived keys the plugin writes itself that must also be sealed. */
+	secretKeys?: string[];
 }
 
 export interface CatalogCard {
