@@ -15,6 +15,11 @@ declare global {
 		// the plugin added with setupSave. An empty string clears a key.
 		setup(): Record<string, string> | string;
 		setupSave(values: Record<string, string>): void;
+		// tmdb is the app-wide TMDB credential (the one MyTV uses), so a plugin
+		// does not make the user paste a second key. source is "shared",
+		// "plugin" or "".
+		tmdb(): { key: string; source: string } | string;
+		tmdbSave(key: string): void;
 		getCookieHeader(rawUrl: string): string;
 		importCookie(rawCookie: string, targetUrl?: string): void;
 		clearCookies(): void;
@@ -81,10 +86,13 @@ export interface CatalogCard {
 
 export interface FeedSection {
 	id: string;
+	/** hero | shelf | list | rank | progress | grid — the layout the host draws. */
 	type?: string;
 	title: string;
 	subtitle?: string;
 	cards: CatalogCard[];
+	/** Catalog channel the section's 查看全部 opens. */
+	more?: string;
 }
 
 export interface HomeFeed {
@@ -152,6 +160,17 @@ export interface SeasonVariant {
 	remarks?: string;
 }
 
+export interface PersonItem {
+	name: string;
+	role?: string;
+	photo?: string;
+}
+
+export interface FactItem {
+	label: string;
+	value: string;
+}
+
 export interface WorkDetail {
 	card: CatalogCard;
 	description?: string;
@@ -159,6 +178,16 @@ export interface WorkDetail {
 	total_episode_count?: number;
 	episode_progress_text?: string;
 	variants?: SeasonVariant[];
+
+	tagline?: string;
+	score?: string;
+	/** Where score came from: "TMDB", "Emby"… */
+	score_from?: string;
+	facts?: FactItem[];
+	people?: PersonItem[];
+	keywords?: string[];
+	stills?: string[];
+	recommendations?: CatalogCard[];
 }
 
 export interface EpisodeItem {
@@ -169,6 +198,10 @@ export interface EpisodeItem {
 	title: string;
 	token: string;
 	playback_count?: number;
+	/** Season the episode belongs to; the host groups by it when it is set. */
+	season?: number;
+	/** The episode's own name, drawn under 第N集 instead of replacing it. */
+	subtitle?: string;
 }
 
 export interface EpisodePage {
@@ -188,6 +221,23 @@ export interface LineOption {
 	resolve_required?: boolean;
 	preference_weight?: number;
 	quality?: string;
+	/** direct | transcode — the host groups the picker by this. */
+	kind?: string;
+	/** Small spec chips: 4K, HDR, HEVC, 5.1. */
+	badges?: string[];
+	/** Secondary line: bitrate, size, container. */
+	note?: string;
+}
+
+export interface SubtitleTrack {
+	id: string;
+	label: string;
+	lang?: string;
+	format?: string;
+	url: string;
+	headers?: Record<string, string>;
+	default?: boolean;
+	forced?: boolean;
 }
 
 export interface EpisodeResolve {
@@ -214,6 +264,8 @@ export interface ResolvedStream {
 	display_name?: string;
 	next_episode_token?: string;
 	lines?: LineOption[];
+	/** Subtitles the server holds for this item; the host fetches and draws them. */
+	subtitles?: SubtitleTrack[];
 }
 
 export interface DanmakuItem {

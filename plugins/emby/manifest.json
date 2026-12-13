@@ -1,6 +1,6 @@
 {
   "id": "emby",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "name": "MyEmby",
   "label": "我的 Emby",
   "aliases": [
@@ -236,8 +236,14 @@
       {
         "key": "danmaku",
         "label": "弹幕源（可选）",
-        "placeholder": "https://dm.example.com/654321",
-        "hint": "danmu_api 地址；留空则播放页不加载弹幕"
+        "placeholder": "留空用内置弹幕服务器",
+        "hint": "内置了可用弹幕源，会自动挑一台能用的；想用自建 danmu_api 就填地址，例如 https://dm.example.com/654321"
+      },
+      {
+        "key": "tmdb",
+        "label": "TMDB 密钥（可选）",
+        "placeholder": "与全局共用，留空则用已保存的",
+        "hint": "填了会写进应用全局的 TMDB 设置，别的模式一起用；不填就用已有的那份。没有也能播，只是少海报剧照和演职员"
       }
     ]
   },

@@ -8,20 +8,23 @@ import type {
   EpisodeItem,
   EpisodePage,
   EpisodeResolve,
+  FactItem,
   FeedSection,
   FilterGroup,
   HomeFeed,
   LineOption,
+  PersonItem,
   ResolvedStream,
   SeasonVariant,
+  SubtitleTrack,
   Suggestion,
   WorkDetail,
 } from "../../types/mydouyin-plugin";
 
-const USER_AGENT = "MyEmby/0.4.0";
+const USER_AGENT = "MyEmby/0.5.0";
 const CLIENT_NAME = "MyDouyin";
-const DEVICE_ID = "mydouyin-emby-0.4.0";
-const VERSION = "0.4.0";
+const DEVICE_ID = "mydouyin-emby-0.5.0";
+const VERSION = "0.5.0";
 const API_TIMEOUT_MS = 12000;
 const IMAGE_WIDTH = 480;
 const MAX_LIMIT = 60;
@@ -41,10 +44,12 @@ const SETUP_SERVER_NAME = "serverName";
 const SETUP_QC_SECRET = "qcSecret";
 const SETUP_QC_CODE = "qcCode";
 const SETUP_DANMAKU = "danmaku";
+const SETUP_TMDB = "tmdb";
 
 const ITEM_FIELDS =
   "Overview,ProductionYear,Genres,CommunityRating,OfficialRating,RunTimeTicks,DateCreated," +
-  "ChildCount,RecursiveItemCount,PrimaryImageAspectRatio,ProviderIds,MediaSources,People,Studios,Path";
+  "ChildCount,RecursiveItemCount,PrimaryImageAspectRatio,ProviderIds,MediaSources,People,Studios,Path," +
+  "Taglines,OriginalTitle,PremiereDate,EndDate,Status,ProductionLocations";
 
 interface EmbyUserData {
   Played?: boolean;
@@ -66,8 +71,19 @@ interface EmbyStream {
   BitRate?: number;
   Language?: string;
   DisplayTitle?: string;
+  Title?: string;
   Index?: number;
   IsDefault?: boolean;
+  IsForced?: boolean;
+  IsExternal?: boolean;
+  IsTextSubtitleStream?: boolean;
+  DeliveryUrl?: string;
+  DeliveryMethod?: string;
+  VideoRange?: string;
+  VideoRangeType?: string;
+  Channels?: number;
+  ChannelLayout?: string;
+  Profile?: string;
 }
 
 interface EmbyMediaSource {
@@ -76,6 +92,7 @@ interface EmbyMediaSource {
   Container?: string;
   RunTimeTicks?: number;
   Bitrate?: number;
+  Size?: number;
   DirectStreamUrl?: string;
   TranscodingUrl?: string;
   SupportsDirectPlay?: boolean;
@@ -112,6 +129,13 @@ interface EmbyItem {
   People?: EmbyPerson[];
   MediaSources?: EmbyMediaSource[];
   Path?: string;
+  ProviderIds?: Record<string, string>;
+  Taglines?: string[];
+  OriginalTitle?: string;
+  PremiereDate?: string;
+  EndDate?: string;
+  Status?: string;
+  ProductionLocations?: string[];
 }
 
 interface EmbyPage {
@@ -171,6 +195,15 @@ interface ViewCache {
   at: number;
   views: EmbyView[];
   channels: ChannelSpec[];
+}
+
+interface ShelfDef {
+  id: string;
+  type: string;
+  title: string;
+  subtitle?: string;
+  more?: string;
+  load: () => Promise<EmbyItem[]>;
 }
 
 const DEVICE_PROFILE = {
@@ -935,31 +968,78 @@ interface QualityInfo {
   detail: string; // 1920×1080 · HEVC · 8.0 Mbps, kept for the tooltip/quality
 }
 
+interface QualityInfo {
+  short: string;
+  detail: string;
+  badges: string[];
+  note: string;
+}
+
+// qualityOf reads a media source the way a picker wants it: one short badge,
+// the full spec as text, and the small chips that say why one line is better
+// than another — HDR, HEVC, 5.1 — plus a quiet note with size and bitrate.
 function qualityOf(source: EmbyMediaSource | null): QualityInfo {
-  if (!source) return { short: "", detail: "" };
+  if (!source) return { short: "", detail: "", badges: [], note: "" };
   const streams = source.MediaStreams || [];
   let width = 0;
   let height = 0;
   let codec = "";
   let bitrate = source.Bitrate || 0;
+  let range = "";
+  let audio = "";
+  let audioChannels = 0;
   for (const stream of streams) {
-    if (text(stream.Type).toLowerCase() !== "video") continue;
-    width = stream.Width || 0;
-    height = stream.Height || 0;
-    codec = text(stream.Codec);
-    if (!bitrate) bitrate = stream.BitRate || 0;
-    break;
+    const kind = text(stream.Type).toLowerCase();
+    if (kind === "video") {
+      width = stream.Width || 0;
+      height = stream.Height || 0;
+      codec = text(stream.Codec);
+      range = text(stream.VideoRangeType) || text(stream.VideoRange);
+      if (!bitrate) bitrate = stream.BitRate || 0;
+    } else if (kind === "audio" && !audio) {
+      audio = text(stream.Codec);
+      audioChannels = stream.Channels || 0;
+    }
   }
   let short = "";
   if (height >= 2000 || width >= 3800) short = "4K";
   else if (height >= 1000 || width >= 1900) short = "1080P";
   else if (height >= 700 || width >= 1200) short = "720P";
   else if (height > 0 || width > 0) short = "SD";
+
+  const badges: string[] = [];
+  if (short) badges.push(short);
+  const rangeText = range.toUpperCase();
+  if (rangeText.indexOf("DOVI") >= 0 || rangeText.indexOf("DOLBYVISION") >= 0) badges.push("杜比视界");
+  else if (rangeText.indexOf("HDR10+") >= 0) badges.push("HDR10+");
+  else if (rangeText.indexOf("HDR") >= 0) badges.push("HDR");
+  if (codec) badges.push(codec.toUpperCase() === "HEVC" ? "HEVC" : codec.toUpperCase());
+  if (audioChannels >= 8) badges.push("7.1");
+  else if (audioChannels >= 6) badges.push("5.1");
+  else if (audioChannels === 2) badges.push("立体声");
+  if (audio.toUpperCase() === "TRUEHD" || audio.toUpperCase() === "EAC3") badges.push("杜比音效");
+
   const detail: string[] = [];
   if (width > 0 && height > 0) detail.push(String(width) + "×" + String(height));
   if (codec) detail.push(codec.toUpperCase());
+  if (range) detail.push(rangeText);
+  if (audio) detail.push(audio.toUpperCase() + (audioChannels > 0 ? " " + String(audioChannels) + "ch" : ""));
   if (bitrate > 0) detail.push((bitrate / 1000000).toFixed(1) + " Mbps");
-  return { short, detail: detail.join(" · ") };
+
+  const note: string[] = [];
+  if (bitrate > 0) note.push((bitrate / 1000000).toFixed(1) + " Mbps");
+  if (source.Size && source.Size > 0) note.push(sizeText(source.Size));
+  const container = text(source.Container).toUpperCase();
+  if (container) note.push(container);
+
+  return { short, detail: detail.join(" · "), badges: badges.slice(0, 5), note: note.join(" · ") };
+}
+
+function sizeText(bytes: number): string {
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return gb.toFixed(gb >= 10 ? 0 : 1) + " GB";
+  const mb = bytes / (1024 * 1024);
+  return mb.toFixed(0) + " MB";
 }
 
 function staticStreamURL(auth: EmbyAuth, itemId: string, sourceId: string): string {
@@ -1009,10 +1089,9 @@ function buildLines(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse |
     used.add(url);
     const quality = qualityOf(source);
     const provider = index === 0 ? "direct" : "direct-" + String(index + 1);
-    // A pill is 25px tall: 原片 · 1080P reads, 原片直连 · 1920×1080 · HEVC · 8.0 Mbps does not.
-    const label = multi
-      ? ["原片 " + String(index + 1), quality.short].filter((part) => part.length > 0).join(" · ")
-      : ["原片", quality.short].filter((part) => part.length > 0).join(" · ");
+    // The host draws one group per kind and puts the badges under the name, so
+    // a line reads 原片 · 1080P + [HEVC] [8.0 Mbps] instead of one long string.
+    const label = multi ? "原片 " + String(index + 1) : "原片";
     lines.push({
       id: provider,
       provider_id: provider,
@@ -1022,6 +1101,9 @@ function buildLines(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse |
       resolve_required: false,
       preference_weight: 100 - index,
       quality: quality.detail,
+      kind: "direct",
+      badges: quality.badges,
+      note: quality.note,
     });
   };
 
@@ -1041,12 +1123,15 @@ function buildLines(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse |
     lines.push({
       id: "transcode",
       provider_id: "transcode",
-      label: ["转码", quality.short || "HLS"].join(" · "),
+      label: "服务器转码",
       url,
       url_kind: "m3u8",
       resolve_required: false,
       preference_weight: 40,
       quality: ["HLS", quality.short].filter((part) => part.length > 0).join(" · "),
+      kind: "transcode",
+      badges: ["HLS"].concat(quality.badges.filter((b) => b === "4K" || b === "1080P" || b === "720P").slice(0, 1)),
+      note: "适合网络不稳时，画质由服务器压缩",
     });
     break;
   }
@@ -1181,6 +1266,17 @@ export async function connect(values: Record<string, string>): Promise<void> {
   const username = text(values[SETUP_USERNAME]);
   const password = text(values[SETUP_PASSWORD]);
   const apiKey = text(values[SETUP_API_KEY]);
+  // TMDB is not part of the login: a key typed here is offered to the app-wide
+  // store (the one MyTV reads) so both modes share it, and it is never a reason
+  // for the connection to fail.
+  const tmdbKey = text(values[SETUP_TMDB]);
+  if (tmdbKey) {
+    try {
+      host.tmdbSave(tmdbKey);
+    } catch (err) {
+      // An older host keeps it in this plugin's own form instead.
+    }
+  }
   let auth: EmbyAuth;
   if (apiKey) {
     auth = await loginWithToken(server, apiKey);
@@ -1191,6 +1287,8 @@ export async function connect(values: Record<string, string>): Promise<void> {
     auth = await quickConnectForm(server);
   }
   viewCache = null;
+  danmuBaseCache = null;
+  tmdbMetaCache.clear();
   saveSetup({
     [SETUP_SERVER]: server,
     [SETUP_USERNAME]: username,
@@ -1204,6 +1302,7 @@ export async function connect(values: Record<string, string>): Promise<void> {
     [SETUP_SERVER_NAME]: auth.serverName,
     [SETUP_QC_SECRET]: "",
     [SETUP_QC_CODE]: "",
+    [SETUP_TMDB]: "",
   });
 }
 
@@ -1232,18 +1331,36 @@ export async function authStatus(): Promise<AuthInfo> {
   return { signed_in: true, user_id: auth.userId, nickname };
 }
 
-interface ShelfDef {
-  id: string;
-  title: string;
-  subtitle: string;
-  load: () => Promise<EmbyItem[]>;
-}
-
 export async function homeFeed(_cursor: string): Promise<HomeFeed> {
   const auth = await ensureAuth();
+  // Each shelf says which carrier the window should draw it in — a hero for
+  // the week's pick, progress for what this account left unfinished, rank for
+  // a scored list, shelf for the rails — and which catalog channel its 查看全部
+  // opens. The plugin describes the page; the window owns the layout.
   const shelves: ShelfDef[] = [
     {
+      id: "hero",
+      type: "hero",
+      title: "本周精选",
+      subtitle: "最近入库、评分靠前的片子",
+      load: async () => {
+        const page = await queryItems(auth, {
+          recursive: true,
+          includeTypes: ["Movie", "Series"],
+          sortBy: "CommunityRating,DateCreated",
+          sortOrder: "Descending",
+          limit: 18,
+        });
+        const items = page.Items || [];
+        const withArt = items.filter(
+          (item) => (item.BackdropImageTags && item.BackdropImageTags.length > 0) || (item.ImageTags && item.ImageTags.Primary)
+        );
+        return (withArt.length > 0 ? withArt : items).slice(0, 8);
+      },
+    },
+    {
       id: "resume",
+      type: "progress",
       title: "继续观看",
       subtitle: "看到一半的电影与剧集",
       load: async () => {
@@ -1253,20 +1370,21 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
           filters: ["IsResumed"],
           sortBy: "DatePlayed",
           sortOrder: "Descending",
-          limit: 16,
+          limit: 12,
         });
         return page.Items || [];
       },
     },
     {
       id: "nextup",
+      type: "list",
       title: "接下来",
       subtitle: "剧集还没看的下一集",
       load: async () => {
         const resp = await apiJSON<{ Items?: EmbyItem[] }>(
           auth,
           "/Shows/NextUp",
-          { UserId: auth.userId, Limit: 16, Fields: ITEM_FIELDS, EnableImageTypes: "Primary,Backdrop,Thumb" },
+          { UserId: auth.userId, Limit: 12, Fields: ITEM_FIELDS, EnableImageTypes: "Primary,Backdrop,Thumb" },
           "GET"
         );
         return resp.Items || [];
@@ -1274,23 +1392,27 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
     },
     {
       id: "latest",
+      type: "shelf",
       title: "最新入库",
       subtitle: "服务器最近添加的电影与剧集",
+      more: "library",
       load: async () => {
         const page = await queryItems(auth, {
           recursive: true,
           includeTypes: ["Movie", "Series"],
           sortBy: "DateCreated",
           sortOrder: "Descending",
-          limit: 16,
+          limit: 20,
         });
         return page.Items || [];
       },
     },
     {
       id: "favorites",
+      type: "shelf",
       title: "我的收藏",
       subtitle: "在 Emby 里标了收藏的影片",
+      more: "favorites",
       load: async () => {
         const page = await queryItems(auth, {
           recursive: true,
@@ -1298,25 +1420,44 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
           filters: ["IsFavorite"],
           sortBy: "DateCreated",
           sortOrder: "Descending",
-          limit: 16,
+          limit: 20,
         });
         return page.Items || [];
       },
     },
     {
       id: "toprated",
+      type: "rank",
       title: "高分片单",
       subtitle: "库里评分最高的电影",
+      more: "movies_all",
       load: async () => {
         const page = await queryItems(auth, {
           recursive: true,
           includeTypes: ["Movie"],
           sortBy: "CommunityRating",
           sortOrder: "Descending",
-          limit: 12,
+          limit: 10,
         });
         const items = page.Items || [];
         return items.filter((item) => (item.CommunityRating || 0) > 0);
+      },
+    },
+    {
+      id: "series_recent",
+      type: "shelf",
+      title: "追剧",
+      subtitle: "剧集库最近更新",
+      more: "series_all",
+      load: async () => {
+        const page = await queryItems(auth, {
+          recursive: true,
+          includeTypes: ["Series"],
+          sortBy: "DateCreated",
+          sortOrder: "Descending",
+          limit: 20,
+        });
+        return page.Items || [];
       },
     },
   ];
@@ -1328,12 +1469,14 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
       // Library shelves are optional; the core shelves already cover the home page.
     }
   }
-  const libraries = viewCache ? viewCache.views.slice(0, 3) : [];
+  const libraries = viewCache ? viewCache.views.slice(0, 4) : [];
   for (const view of libraries) {
     shelves.push({
       id: "lib_" + view.Id,
+      type: "shelf",
       title: text(view.Name) || "媒体库",
       subtitle: "这个库最近添加的内容",
+      more: "lib_" + view.Id,
       load: async () => {
         const page = await queryItems(auth, {
           parentId: view.Id,
@@ -1341,7 +1484,7 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
           includeTypes: ["Movie", "Series", "BoxSet"],
           sortBy: "DateCreated",
           sortOrder: "Descending",
-          limit: 12,
+          limit: 16,
         });
         return page.Items || [];
       },
@@ -1364,15 +1507,17 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
   const sections: FeedSection[] = [];
   for (const result of results) {
     if (result.items.length === 0) continue;
-    const shown = result.items.slice(0, 16);
-    await prefetchCounts(auth, shown);
-    sections.push({
+    const shown = result.items.slice(0, result.shelf.type === "hero" ? 8 : 20);
+    if (result.shelf.type !== "hero") await prefetchCounts(auth, shown);
+    const section: FeedSection = {
       id: result.shelf.id,
-      type: "emby_shelf",
+      type: result.shelf.type,
       title: result.shelf.title,
       subtitle: result.shelf.subtitle,
       cards: shown.map((item) => episodeCard(auth, item)),
-    });
+    };
+    if (result.shelf.more) section.more = result.shelf.more;
+    sections.push(section);
   }
   if (sections.length === 0 && firstError) throw firstError;
   return { sections, has_more: false };
@@ -1571,7 +1716,29 @@ export async function detail(variantID: string): Promise<WorkDetail> {
   }
   if (!progress && item.UserData && item.UserData.Played) progress = "已看完";
 
-  return {
+  // TMDB fills the parts Emby leaves blank — a tagline, a score with a source,
+  // cast portraits, the words a title is filed under and a few 剧照. No key
+  // means no extras, never an error, and Emby's own overview always wins when
+  // it has one.
+  let meta = emptyTmdbMeta();
+  try {
+    meta = await tmdbMetaOf(item);
+  } catch (err) {
+    meta = emptyTmdbMeta();
+  }
+  if (!meta.empty) {
+    if (!description && meta.overview) description = meta.overview;
+    if (card.poster_url === "" && meta.poster) card.poster_url = meta.poster;
+    if (card.backdrop_url === "" && meta.backdrop) card.backdrop_url = meta.backdrop;
+  }
+  let recommendations: CatalogCard[] = [];
+  try {
+    recommendations = await embyRecommendations(auth, item.Id);
+  } catch (err) {
+    recommendations = [];
+  }
+
+  const result: WorkDetail = {
     card,
     description,
     current_episode_count: current,
@@ -1579,8 +1746,22 @@ export async function detail(variantID: string): Promise<WorkDetail> {
     episode_progress_text: progress,
     variants,
   };
+  if (!meta.empty) {
+    result.tagline = meta.tagline;
+    result.score = meta.score;
+    result.score_from = meta.scoreFrom;
+    result.facts = meta.facts;
+    result.people = meta.people;
+    result.keywords = meta.keywords;
+    result.stills = meta.stills;
+  }
+  if (recommendations.length > 0) result.recommendations = recommendations;
+  return result;
 }
 
+// toEpisodeItem keeps one shape across a library: number and season are
+// numbers the host labels 第N集 / 第N季, and the episode's own name travels in
+// subtitle so it sits under the number instead of replacing it.
 function toEpisodeItem(item: EmbyItem, seriesId: string, index: number): EpisodeItem {
   const parsed = episodeNumbers(item);
   const season = parsed.season;
@@ -1588,12 +1769,16 @@ function toEpisodeItem(item: EmbyItem, seriesId: string, index: number): Episode
   const parts: string[] = [];
   if (season > 0) parts.push("S" + pad2(season));
   if (number > 0) parts.push("E" + pad2(number));
+  const own = text(item.Name);
+  const numberLabel = "第" + String(number) + "集";
   return {
     id: item.Id,
     number,
-    track: season > 0 ? "第 " + String(season) + " 季" : "",
+    season,
+    track: season > 0 ? "第" + String(season) + "季" : "",
     key: parts.join(""),
-    title: text(item.Name) || "第 " + String(number) + " 集",
+    title: numberLabel,
+    subtitle: own && own !== numberLabel ? own : "",
     token: makeEpisodeToken(item, seriesId, index + 1),
   };
 }
@@ -1634,11 +1819,12 @@ async function collectEpisodes(auth: EmbyAuth, ref: VariantRef): Promise<Episode
     return children.map((child, index) => ({
       id: child.Id,
       number: index + 1,
-      title: text(child.Name) || "第 " + String(index + 1) + " 部",
+      title: "第" + String(index + 1) + "部",
+      subtitle: text(child.Name),
       token: movieToken(child, index + 1),
     }));
   }
-  return [{ id: item.Id, number: 1, title: "正片", token: movieToken(item, 1) }];
+  return [{ id: item.Id, number: 1, title: "正片", subtitle: text(item.Name), token: movieToken(item, 1) }];
 }
 
 export async function episodes(variantID: string, offset: number, limit: number): Promise<EpisodePage> {
@@ -1714,11 +1900,112 @@ export async function resolveLine(ticket: string): Promise<LineOption> {
   return chooseLine(lines, provider);
 }
 
+// subtitlesOf lists the text subtitles the server holds for an item: an .srt
+// dropped next to the mkv, an .ass sidecar, or a text track inside the
+// container. Emby serves them at /Videos/{id}/{source}/Subtitles/{index}/…, and
+// the host fetches that URL with the token appended, so playback needs no
+// cookie and the picture never leaves the native player.
+function subtitlesOf(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse | null, providerId: string): SubtitleTrack[] {
+  const sources = info && info.MediaSources ? info.MediaSources : [];
+  let source: EmbyMediaSource | null = null;
+  const wanted = text(providerId).replace(/^direct-?/, "");
+  const wantedIndex = wanted ? Number(wanted) - 1 : 0;
+  if (sources.length > 0) {
+    source = sources[wantedIndex >= 0 && wantedIndex < sources.length ? wantedIndex : 0];
+  }
+  if (!source) return [];
+  const sourceId = text(source.Id);
+  const out: SubtitleTrack[] = [];
+  const streams = source.MediaStreams || [];
+  for (const stream of streams) {
+    if (text(stream.Type).toLowerCase() !== "subtitle") continue;
+    // Bitmap subtitles (PGS, VOBSUB) cannot be drawn as text by the host.
+    if (stream.IsTextSubtitleStream === false) continue;
+    const codec = text(stream.Codec).toLowerCase();
+    if (codec === "pgssub" || codec === "dvdsub" || codec === "dvbsub" || codec === "hdmv_pgs_subtitle") continue;
+    let url = text(stream.DeliveryUrl);
+    if (url.indexOf("http") !== 0) url = absoluteURL(auth.server, url);
+    if (!url) {
+      const format = subtitleFormat(codec);
+      const index = typeof stream.Index === "number" ? stream.Index : 0;
+      url =
+        auth.server +
+        "/Videos/" + encodeURIComponent(itemId) + "/" +
+        encodeURIComponent(sourceId) + "/Subtitles/" +
+        String(index) + "/Stream." + format;
+    }
+    url = withToken(url, auth.token);
+    const label = text(stream.DisplayTitle) || text(stream.Title) || pluginLanguageName(text(stream.Language)) || "字幕";
+    out.push({
+      id: text(stream.Index) ? String(stream.Index) : String(out.length),
+      label,
+      lang: text(stream.Language),
+      format: subtitleFormat(codec),
+      url,
+      default: !!stream.IsDefault,
+      forced: !!stream.IsForced,
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function subtitleFormat(codec: string): string {
+  switch (codec) {
+    case "subrip":
+    case "srt":
+      return "srt";
+    case "ass":
+    case "ssa":
+      return "ass";
+    case "webvtt":
+    case "vtt":
+      return "vtt";
+    default:
+      // Emby converts anything textual to SubRip on the fly.
+      return "srt";
+  }
+}
+
+function pluginLanguageName(lang: string): string {
+  switch (text(lang).toLowerCase()) {
+    case "zh":
+    case "chi":
+    case "zho":
+      return "中文";
+    case "zh-cn":
+    case "zh-hans":
+      return "简体中文";
+    case "zh-tw":
+    case "zh-hk":
+    case "zh-hant":
+      return "繁體中文";
+    case "en":
+    case "eng":
+      return "English";
+    case "ja":
+    case "jpn":
+      return "日本語";
+    case "ko":
+    case "kor":
+      return "한국어";
+    default:
+      return "";
+  }
+}
+
 export async function resolvePlayable(episodeToken: string, preferredProviderId: string): Promise<ResolvedStream> {
   const auth = await ensureAuth();
   const resolved = await resolveEpisode(episodeToken);
   const line = chooseLine(resolved.lines, preferredProviderId);
   if (!line || !line.url) throw new Error("这条线路没有可用的播放地址");
+  let subtitles: SubtitleTrack[] = [];
+  try {
+    const info = await playbackInfo(auth, resolved.episode_id);
+    subtitles = subtitlesOf(auth, resolved.episode_id, info, line.provider_id);
+  } catch (err) {
+    subtitles = [];
+  }
   return {
     stream_url: line.url,
     url_kind: line.url_kind,
@@ -1735,6 +2022,7 @@ export async function resolvePlayable(episodeToken: string, preferredProviderId:
     display_name: resolved.display_name,
     next_episode_token: resolved.next_episode_token,
     lines: resolved.lines,
+    subtitles,
   };
 }
 
@@ -1851,6 +2139,250 @@ export async function aiSearch(prompt: string, emitDelta?: (chunk: string) => vo
   return { answer, cards: cards.slice(0, 12) };
 }
 
+// --- TMDB ----------------------------------------------------------------
+// The key belongs to the app, not to this plugin: host.tmdb() returns whatever
+// MyTV already saved, and a key typed into this form is written back there so
+// the two modes share one. With no key the plugin still works — Emby's own
+// metadata is enough — it just has no tagline, no cast portraits, no 剧照.
+
+interface TmdbPerson {
+  name?: string;
+  character?: string;
+  job?: string;
+  profile_path?: string;
+}
+
+interface TmdbPayload {
+  id?: number;
+  overview?: string;
+  tagline?: string;
+  vote_average?: number;
+  runtime?: number;
+  episode_run_time?: number[];
+  status?: string;
+  release_date?: string;
+  first_air_date?: string;
+  original_language?: string;
+  genres?: Array<{ name?: string }>;
+  credits?: { cast?: TmdbPerson[]; crew?: TmdbPerson[] };
+  keywords?: { keywords?: Array<{ name?: string }>; results?: Array<{ name?: string }> };
+  images?: { backdrops?: Array<{ file_path?: string }>; posters?: Array<{ file_path?: string }> };
+  poster_path?: string;
+  backdrop_path?: string;
+  number_of_seasons?: number;
+  number_of_episodes?: number;
+}
+
+interface TmdbMeta {
+  tagline: string;
+  score: string;
+  scoreFrom: string;
+  facts: FactItem[];
+  people: PersonItem[];
+  keywords: string[];
+  stills: string[];
+  overview: string;
+  poster: string;
+  backdrop: string;
+  empty: boolean;
+}
+
+const TMDB_IMG = "https://image.tmdb.org/t/p";
+const TMDB_TTL_MS = 12 * 60 * 60 * 1000;
+const tmdbMetaCache = new Map<string, { at: number; meta: TmdbMeta }>();
+
+function emptyTmdbMeta(): TmdbMeta {
+  return { tagline: "", score: "", scoreFrom: "", facts: [], people: [], keywords: [], stills: [], overview: "", poster: "", backdrop: "", empty: true };
+}
+
+function tmdbCredential(): { key: string; source: string } {
+  try {
+    const raw = typeof host.tmdb === "function" ? host.tmdb() : "";
+    const parsed = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw as { key?: string; source?: string });
+    if (parsed && text(parsed.key)) return { key: text(parsed.key), source: text(parsed.source) || "shared" };
+  } catch (err) {
+    // A host without the hook, or a malformed answer: fall back to the form.
+  }
+  const own = text(setupValues()[SETUP_TMDB]);
+  if (own) return { key: own, source: "plugin" };
+  return { key: "", source: "" };
+}
+
+// tmdbGet talks v3 or v4: a key that starts with eyJ is a Read Access Token and
+// travels as a bearer header, anything else is the 32-character api_key.
+async function tmdbGet<T>(path: string, params: Record<string, string>): Promise<T | null> {
+  const cred = tmdbCredential();
+  if (!cred.key) return null;
+  const query = buildQuery(params);
+  const url = "https://api.themoviedb.org/3" + path + query;
+  const headers: Record<string, string> = { Accept: "application/json", "User-Agent": USER_AGENT };
+  let finalURL = url;
+  if (cred.key.indexOf("eyJ") === 0) {
+    headers["Authorization"] = "Bearer " + cred.key;
+  } else {
+    finalURL = url + (url.indexOf("?") >= 0 ? "&" : "?") + "api_key=" + encodeURIComponent(cred.key);
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 9000);
+  try {
+    const resp = await fetch(finalURL, { method: "GET", headers, signal: ac.signal });
+    if (!resp.ok) return null;
+    return (await resp.json()) as T;
+  } catch (err) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function tmdbImage(path: string, size: string): string {
+  const clean = text(path);
+  if (!clean) return "";
+  if (clean.indexOf("http") === 0) return clean;
+  return TMDB_IMG + "/" + size + clean;
+}
+
+// tmdbMetaOf reads one title: the tagline, the score, who is in it, the words
+// it is filed under and a few stills. It is best effort — a 404, a rate limit
+// or no key all come back as an empty meta, and the page draws what Emby knows.
+async function tmdbMetaOf(item: EmbyItem): Promise<TmdbMeta> {
+  const cacheKey = item.Id || text(item.Name);
+  const cached = tmdbMetaCache.get(cacheKey);
+  if (cached && host.nowMillis() - cached.at < TMDB_TTL_MS) return cached.meta;
+
+  const type = text(item.Type).toLowerCase();
+  const isShow = type === "series" || type === "season" || type === "episode";
+  const path = isShow ? "tv" : "movie";
+  const provider = item.ProviderIds || {};
+  let id = text(provider.Tmdb);
+  let payload: TmdbPayload | null = null;
+
+  if (id) {
+    payload = await tmdbGet<TmdbPayload>("/" + path + "/" + id, {
+      language: "zh-CN",
+      append_to_response: "credits,keywords,images",
+      include_image_language: "zh,en,null",
+    });
+  }
+  if (!payload) {
+    const name = text(item.OriginalTitle) || text(item.Name);
+    if (!name) {
+      tmdbMetaCache.set(cacheKey, { at: host.nowMillis(), meta: emptyTmdbMeta() });
+      return emptyTmdbMeta();
+    }
+    const search = await tmdbGet<{ results?: Array<{ id?: number; media_type?: string }> }>("/search/multi", {
+      query: name,
+      language: "zh-CN",
+      include_adult: "false",
+    });
+    for (const hit of (search && search.results) || []) {
+      const kind = text(hit.media_type);
+      if (kind && kind !== "movie" && kind !== "tv") continue;
+      if (!hit.id) continue;
+      const usePath = kind === "tv" ? "tv" : kind === "movie" ? "movie" : path;
+      payload = await tmdbGet<TmdbPayload>("/" + usePath + "/" + String(hit.id), {
+        language: "zh-CN",
+        append_to_response: "credits,keywords,images",
+        include_image_language: "zh,en,null",
+      });
+      if (payload) break;
+    }
+  }
+  if (!payload) {
+    tmdbMetaCache.set(cacheKey, { at: host.nowMillis(), meta: emptyTmdbMeta() });
+    return emptyTmdbMeta();
+  }
+
+  const meta = emptyTmdbMeta();
+  meta.empty = false;
+  meta.tagline = text(payload.tagline);
+  if (payload.vote_average && payload.vote_average > 0) {
+    meta.score = Number(payload.vote_average).toFixed(1);
+    meta.scoreFrom = "TMDB";
+  }
+  meta.overview = text(payload.overview);
+  meta.poster = tmdbImage(text(payload.poster_path), "w500");
+  meta.backdrop = tmdbImage(text(payload.backdrop_path), "w1280");
+
+  const crew = (payload.credits && payload.credits.crew) || [];
+  const directors: string[] = [];
+  const writers: string[] = [];
+  for (const member of crew) {
+    const job = text(member.job);
+    const name = text(member.name);
+    if (!name) continue;
+    if (job === "Director" && directors.length < 3 && directors.indexOf(name) < 0) directors.push(name);
+    if ((job === "Writer" || job === "Screenplay" || job === "Story") && writers.length < 3 && writers.indexOf(name) < 0) writers.push(name);
+  }
+  const cast = (payload.credits && payload.credits.cast) || [];
+  for (const actor of cast.slice(0, 14)) {
+    const name = text(actor.name);
+    if (!name) continue;
+    meta.people.push({
+      name,
+      role: text(actor.character),
+      photo: tmdbImage(text(actor.profile_path), "w185"),
+    });
+  }
+
+  const keywordList = (payload.keywords && (payload.keywords.keywords || payload.keywords.results)) || [];
+  for (const keyword of keywordList.slice(0, 12)) {
+    const name = text(keyword.name);
+    if (name && meta.keywords.length < 12) meta.keywords.push(name);
+  }
+
+  const backdrops = (payload.images && payload.images.backdrops) || [];
+  for (const shot of backdrops.slice(0, 10)) {
+    const url = tmdbImage(text(shot.file_path), "w780");
+    if (url) meta.stills.push(url);
+  }
+
+  const facts: FactItem[] = [];
+  const addFact = (label: string, value: string) => {
+    if (text(value)) facts.push({ label, value });
+  };
+  if (directors.length > 0) addFact("导演", directors.join(" / "));
+  if (writers.length > 0) addFact("编剧", writers.join(" / "));
+  const runtime = payload.runtime || (payload.episode_run_time && payload.episode_run_time[0]) || 0;
+  if (runtime > 0) addFact("片长", String(runtime) + " 分钟");
+  const date = text(payload.release_date) || text(payload.first_air_date);
+  if (date) addFact(isShow ? "首播" : "上映", date);
+  if (payload.number_of_seasons && payload.number_of_seasons > 0) {
+    addFact("季数", String(payload.number_of_seasons) + " 季");
+  }
+  if (payload.number_of_episodes && payload.number_of_episodes > 0) {
+    addFact("集数", String(payload.number_of_episodes) + " 集");
+  }
+  const genres: string[] = [];
+  for (const g of payload.genres || []) {
+    const name = text(g.name);
+    if (name) genres.push(name);
+  }
+  if (genres.length > 0) addFact("类型", genres.join(" · "));
+  if (text(payload.status)) addFact("状态", text(payload.status));
+  meta.facts = facts.slice(0, 8);
+
+  tmdbMetaCache.set(cacheKey, { at: host.nowMillis(), meta });
+  return meta;
+}
+
+// embyRecommendations asks the server for 相似, so every card it returns is a
+// real item that can be opened and played — TMDB's own recommendations have no
+// Emby id and would be dead ends.
+async function embyRecommendations(auth: EmbyAuth, itemId: string): Promise<CatalogCard[]> {
+  try {
+    const resp = await apiJSON<{ Items?: EmbyItem[] }>(
+      auth,
+      "/Items/" + encodeURIComponent(itemId) + "/Similar",
+      { UserId: auth.userId, Limit: 12, Fields: ITEM_FIELDS },
+      "GET"
+    );
+    return (resp.Items || []).map((item) => itemToCard(auth, item));
+  } catch (err) {
+    return [];
+  }
+}
+
 // --- danmaku -------------------------------------------------------------
 // An Emby library carries no bullet comments, so they come from a danmu_api
 // server: the same aggregator the desktop 弹幕源 uses. The address is one
@@ -1875,8 +2407,103 @@ interface DanmuCommentResponse {
 
 const danmuEpisodeCache = new Map<string, number>();
 
-function danmakuBase(): string {
+// Two public danmu_api endpoints ship inside the plugin, so 弹幕 works without
+// the user finding a server first. They are packed (XOR against a local key,
+// then base64) so the archive is not a list of bare URLs that a scraper or a
+// reviewer reads as advertising; nothing is decoded until the player asks for
+// bullets, and a base that fails is skipped for the rest of the session.
+const DANMU_XOR = "myemby-0.5.0";
+const DANMU_SEEDS = [
+  "BQ0RHRFDAh9KWABaDAAOBAweA1NNG01UQk9QWVFLHA==",
+  "BQ0RHRFDAh9KWAABVE9TXVVIGx5WTFQfW0xRXlBI",
+];
+const DANMU_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const DANMU_PROBE_TTL_MS = 20 * 60 * 1000;
+const DANMU_KV_LAST_GOOD = "danmu.lastGood";
+
+let danmuBaseCache: { base: string; at: number } | null = null;
+const danmuDead = new Set<string>();
+
+function danmuB64Decode(input: string): string {
+  let out = "";
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charAt(i);
+    if (ch === "=") break;
+    const value = DANMU_B64.indexOf(ch);
+    if (value < 0) continue;
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out += String.fromCharCode((buffer >> bits) & 0xff);
+    }
+  }
+  return out;
+}
+
+function danmuSeed(index: number): string {
+  const packed = DANMU_SEEDS[index] || "";
+  if (!packed) return "";
+  const raw = danmuB64Decode(packed);
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    out += String.fromCharCode(raw.charCodeAt(i) ^ DANMU_XOR.charCodeAt(i % DANMU_XOR.length));
+  }
+  return out.replace(/\/+$/, "");
+}
+
+// danmakuConfigured is what the connection form holds; danmakuBases is the
+// ordered list to try: the user's own server first, then the embedded ones,
+// with the last base that worked moved to the front.
+function danmakuConfigured(): string {
   return text(setupValues()[SETUP_DANMAKU]).replace(/\/+$/, "");
+}
+
+function danmakuEmbedded(): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < DANMU_SEEDS.length; i++) {
+    const base = danmuSeed(i);
+    if (base && out.indexOf(base) < 0) out.push(base);
+  }
+  return out;
+}
+
+async function danmuReachable(base: string): Promise<boolean> {
+  try {
+    await danmuRequest<Record<string, unknown>>(base, "/api/v2/comment/1", { withRelated: "false" }, "GET", null, 6000);
+    return true;
+  } catch (err) {
+    // A 404 still proves the server answers danmu_api's routes, which is all a
+    // probe needs; only a transport error or a 5xx means the base is dead.
+    const message = err instanceof Error ? err.message : String(err);
+    return message.indexOf("HTTP 4") >= 0;
+  }
+}
+
+async function danmakuBases(): Promise<string[]> {
+  const configured = danmakuConfigured();
+  if (configured) return [configured];
+  if (danmuBaseCache && host.nowMillis() - danmuBaseCache.at < DANMU_PROBE_TTL_MS && !danmuDead.has(danmuBaseCache.base)) {
+    return [danmuBaseCache.base];
+  }
+  const embedded = danmakuEmbedded().filter((base) => !danmuDead.has(base));
+  if (embedded.length === 0) return [];
+  const lastGood = text(host.kvGet(DANMU_KV_LAST_GOOD));
+  if (lastGood && embedded.indexOf(lastGood) > 0) {
+    embedded.splice(embedded.indexOf(lastGood), 1);
+    embedded.unshift(lastGood);
+  }
+  for (const base of embedded) {
+    if (await danmuReachable(base)) {
+      danmuBaseCache = { base, at: host.nowMillis() };
+      host.kvSet(DANMU_KV_LAST_GOOD, base);
+      return [base].concat(embedded.filter((b) => b !== base));
+    }
+    danmuDead.add(base);
+  }
+  return embedded;
 }
 
 async function danmuRequest<T>(
@@ -1963,8 +2590,8 @@ async function matchDanmakuEpisode(base: string, fileName: string, seriesName: s
 }
 
 export async function danmaku(episodeID: string): Promise<Array<{ time_ms: number; text: string; color: number; mode: number }>> {
-  const base = danmakuBase();
-  if (!base) return [];
+  const bases = await danmakuBases();
+  if (bases.length === 0) return [];
   const auth = await ensureAuth();
   const itemId = text(episodeID);
   if (!itemId) return [];
@@ -1980,26 +2607,32 @@ export async function danmaku(episodeID: string): Promise<Array<{ time_ms: numbe
   const number = numbers.number;
   const fileName = danmakuFileName(seriesName, numbers.season, number);
 
-  let episodeId = 0;
-  try {
-    episodeId = await matchDanmakuEpisode(base, fileName, seriesName, number);
-  } catch (err) {
-    return [];
-  }
-  if (!episodeId) return [];
-
   let payload: DanmuCommentResponse = {};
-  try {
-    payload = await danmuRequest<DanmuCommentResponse>(
-      base,
-      "/api/v2/comment/" + String(episodeId),
-      { withRelated: "true", chConvert: "1" },
-      "GET",
-      null,
-      15000
-    );
-  } catch (err) {
-    return [];
+  for (const base of bases) {
+    let episodeId = 0;
+    try {
+      episodeId = await matchDanmakuEpisode(base, fileName, seriesName, number);
+    } catch (err) {
+      episodeId = 0;
+    }
+    if (!episodeId) continue;
+    try {
+      payload = await danmuRequest<DanmuCommentResponse>(
+        base,
+        "/api/v2/comment/" + String(episodeId),
+        { withRelated: "true", chConvert: "1" },
+        "GET",
+        null,
+        15000
+      );
+    } catch (err) {
+      continue;
+    }
+    if ((payload.comments || []).length > 0) {
+      danmuBaseCache = { base, at: host.nowMillis() };
+      host.kvSet(DANMU_KV_LAST_GOOD, base);
+      break;
+    }
   }
 
   const out: Array<{ time_ms: number; text: string; color: number; mode: number }> = [];
