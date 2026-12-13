@@ -1,6 +1,6 @@
 {
   "id": "emby",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "name": "MyEmby",
   "label": "我的 Emby",
   "aliases": [
@@ -259,5 +259,6 @@
       "query",
       "searchTerm"
     ]
-  }
+  },
+  "description": ""
 }

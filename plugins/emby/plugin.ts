@@ -6,6 +6,8 @@ import type {
   CatalogCard,
   ChannelSpec,
   EpisodeItem,
+  EmbeddedCue,
+  EmbeddedTrack,
   EpisodePage,
   EpisodeResolve,
   FactItem,
@@ -984,6 +986,11 @@ function containerKind(container: string): string {
 interface QualityInfo {
   short: string; // 4K / 1080P / 720P / SD, what a line pill shows
   detail: string; // 1920×1080 · HEVC · 8.0 Mbps, kept for the tooltip/quality
+  badges: string[];
+  note: string;
+  // spec is what the picker's second row prints: the same numbers, kept apart
+  // so the host can lay them out instead of parsing a sentence.
+  spec: { width: number; height: number; bitrate: number; codec: string; hdr: string; channels: string };
 }
 
 interface QualityInfo {
@@ -997,7 +1004,8 @@ interface QualityInfo {
 // the full spec as text, and the small chips that say why one line is better
 // than another — HDR, HEVC, 5.1 — plus a quiet note with size and bitrate.
 function qualityOf(source: EmbyMediaSource | null): QualityInfo {
-  if (!source) return { short: "", detail: "", badges: [], note: "" };
+  const emptySpec = { width: 0, height: 0, bitrate: 0, codec: "", hdr: "", channels: "" };
+  if (!source) return { short: "", detail: "", badges: [], note: "", spec: emptySpec };
   const streams = source.MediaStreams || [];
   let width = 0;
   let height = 0;
@@ -1050,7 +1058,23 @@ function qualityOf(source: EmbyMediaSource | null): QualityInfo {
   const container = text(source.Container).toUpperCase();
   if (container) note.push(container);
 
-  return { short, detail: detail.join(" · "), badges: badges.slice(0, 5), note: note.join(" · ") };
+  const channels = audioChannels >= 8 ? "7.1" : audioChannels >= 6 ? "5.1" : audioChannels === 2 ? "2.0" : "";
+  const hdr = rangeText.indexOf("DOVI") >= 0 || rangeText.indexOf("DOLBYVISION") >= 0
+    ? "杜比视界"
+    : rangeText.indexOf("HDR10+") >= 0
+      ? "HDR10+"
+      : rangeText.indexOf("HDR") >= 0
+        ? "HDR10"
+        : height > 0 || width > 0
+          ? "SDR"
+          : "";
+  return {
+    short,
+    detail: detail.join(" · "),
+    badges: badges.slice(0, 5),
+    note: note.join(" · "),
+    spec: { width, height, bitrate, codec: codec.toUpperCase(), hdr, channels },
+  };
 }
 
 function sizeText(bytes: number): string {
@@ -1122,6 +1146,12 @@ function buildLines(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse |
       kind: "direct",
       badges: quality.badges,
       note: quality.note,
+      width: quality.spec.width,
+      height: quality.spec.height,
+      bitrate: quality.spec.bitrate,
+      codec: quality.spec.codec,
+      hdr: quality.spec.hdr,
+      channels: quality.spec.channels,
     });
   };
 
@@ -1150,6 +1180,12 @@ function buildLines(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse |
       kind: "transcode",
       badges: ["HLS"].concat(quality.badges.filter((b) => b === "4K" || b === "1080P" || b === "720P").slice(0, 1)),
       note: "适合网络不稳时，画质由服务器压缩",
+      width: quality.spec.width,
+      height: quality.spec.height,
+      bitrate: quality.spec.bitrate,
+      codec: quality.spec.codec,
+      hdr: quality.spec.hdr,
+      channels: quality.spec.channels,
     });
     break;
   }
@@ -1412,7 +1448,10 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
     },
     {
       id: "latest",
-      type: "shelf",
+      // 16:9 stills: a new arrival is something to look at, and a row of
+      // wide pictures reads faster than a row of posters when you do not yet
+      // know the names.
+      type: "still",
       title: "最新入库",
       subtitle: "服务器最近添加的电影与剧集",
       more: "library",
@@ -1756,6 +1795,15 @@ export async function detail(variantID: string): Promise<WorkDetail> {
   } catch (err) {
     meta = emptyTmdbMeta();
   }
+  // 豆瓣 runs beside TMDB, not instead of it: TMDB is the structure (poster,
+  // stills, keywords in the server's language), 豆瓣 is the Chinese half. It
+  // never fails a page — no network, a captcha page or a miss all read as "".
+  let chinese = emptyDoubanMeta();
+  try {
+    chinese = await doubanMetaOf(item);
+  } catch (err) {
+    chinese = emptyDoubanMeta();
+  }
   if (!meta.empty) {
     if (!description && meta.overview) description = meta.overview;
     if (card.poster_url === "" && meta.poster) card.poster_url = meta.poster;
@@ -1766,6 +1814,20 @@ export async function detail(variantID: string): Promise<WorkDetail> {
     recommendations = await embyRecommendations(auth, item.Id);
   } catch (err) {
     recommendations = [];
+  }
+
+  // The Chinese half first: a title the server only knows in English gets the
+  // name people search for, and an English 简介 gives way to a Chinese one.
+  if (!chinese.empty) {
+    if (chinese.title && (!hasCJK(card.title) && hasCJK(chinese.title))) card.title = chinese.title;
+    if (chinese.intro && (!description || !hasCJK(description))) description = chinese.intro;
+    if (!card.description || !hasCJK(card.description)) {
+      if (chinese.intro) card.description = chinese.intro;
+    }
+    if (chinese.genres.length > 0 && (card.genres || []).length === 0) card.genres = chinese.genres.slice(0, 4);
+    if (chinese.countries.length > 0 && !card.area) card.area = chinese.countries[0];
+    if (chinese.actors.length > 0 && (card.actors || []).length === 0) card.actors = chinese.actors.slice(0, 6);
+    if (chinese.directors.length > 0 && (card.directors || []).length === 0) card.directors = chinese.directors.slice(0, 3);
   }
 
   const result: WorkDetail = {
@@ -1784,6 +1846,53 @@ export async function detail(variantID: string): Promise<WorkDetail> {
     result.people = meta.people;
     result.keywords = meta.keywords;
     result.stills = meta.stills;
+  }
+  if (!chinese.empty) {
+    // 豆瓣's score is the one a Chinese viewer looks for, so it wins over
+    // TMDB's when both answered; TMDB stays the fallback and keeps its label.
+    if (chinese.score) {
+      const votes = chinese.scoreCount;
+      result.score = chinese.score;
+      result.score_from = votes >= 10000
+        ? "豆瓣 " + (votes / 10000).toFixed(1) + " 万人评价"
+        : votes > 0 ? "豆瓣 " + String(votes) + " 人评价" : "豆瓣";
+    }
+    // Facts: 豆瓣 adds the ones Emby and TMDB do not carry, and never repeats a
+    // label that is already there.
+    const seen = new Set<string>();
+    for (const f of result.facts || []) seen.add(f.label);
+    const extra: FactItem[] = [];
+    const fact = (label: string, value: string): void => {
+      if (!value || seen.has(label)) return;
+      seen.add(label);
+      extra.push({ label, value });
+    };
+    fact("国家", chinese.countries.slice(0, 3).join(" / "));
+    fact("语言", chinese.languages.slice(0, 3).join(" / "));
+    fact("首播", chinese.release);
+    if (chinese.episodes > 0) fact("集数", String(chinese.episodes) + " 集");
+    fact("单集", chinese.durations);
+    fact("类型", chinese.genres.slice(0, 4).join(" / "));
+    if (extra.length > 0) result.facts = (result.facts || []).concat(extra);
+    if (chinese.actors.length > 0) {
+      const named = new Set<string>();
+      for (const p of result.people || []) named.add(p.name);
+      const people: PersonItem[] = (result.people || []).slice();
+      for (const name of chinese.actors.slice(0, 8)) {
+        if (named.has(name)) continue;
+        named.add(name);
+        people.push({ name, role: "演员" });
+      }
+      for (const name of chinese.directors) {
+        if (named.has(name)) continue;
+        named.add(name);
+        people.push({ name, role: "导演" });
+      }
+      result.people = people;
+    }
+    if (chinese.genres.length > 0 && (!result.keywords || result.keywords.length === 0)) {
+      result.keywords = chinese.genres.slice(0, 6);
+    }
   }
   if (recommendations.length > 0) result.recommendations = recommendations;
   return result;
@@ -1935,7 +2044,49 @@ export async function resolveLine(ticket: string): Promise<LineOption> {
 // container. Emby serves them at /Videos/{id}/{source}/Subtitles/{index}/…, and
 // the host fetches that URL with the token appended, so playback needs no
 // cookie and the picture never leaves the native player.
-function subtitlesOf(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse | null, providerId: string): SubtitleTrack[] {
+// embeddedSubtitleTracks reads the container's own subtitle tracks through the
+// host, which is the only component that sees the file as it streams.
+function embeddedSubtitleTracks(streamURL: string): SubtitleTrack[] {
+  const url = text(streamURL);
+  if (!url) return [];
+  let tracks: EmbeddedTrack[] = [];
+  try {
+    tracks = host.mkvTracks(url) || [];
+  } catch (err) {
+    return [];
+  }
+  const out: SubtitleTrack[] = [];
+  for (const track of tracks) {
+    const num = typeof track.num === "number" ? track.num : 0;
+    if (num <= 0) continue;
+    const lang = text(track.language);
+    const label = text(track.name) || pluginLanguageName(lang) || "轨道 " + String(num);
+    if (track.image) {
+      out.push({
+        id: "m" + String(num),
+        label,
+        lang,
+        format: "pgs",
+        url: "",
+        unavailable: "图形字幕，这台服务器不能烧录成文字",
+      });
+      continue;
+    }
+    out.push({
+      id: "e" + String(num),
+      label,
+      lang,
+      format: "ass",
+      url: "",
+      embedded: num,
+      default: !!track.default,
+      forced: !!track.forced,
+    });
+  }
+  return out;
+}
+
+function subtitlesOf(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse | null, providerId: string, streamURL: string): SubtitleTrack[] {
   const sources = info && info.MediaSources ? info.MediaSources : [];
   let source: EmbyMediaSource | null = null;
   const wanted = text(providerId).replace(/^direct-?/, "");
@@ -1943,16 +2094,40 @@ function subtitlesOf(auth: EmbyAuth, itemId: string, info: PlaybackInfoResponse 
   if (sources.length > 0) {
     source = sources[wantedIndex >= 0 && wantedIndex < sources.length ? wantedIndex : 0];
   }
-  if (!source) return [];
+  // Three sources, one list, in the order they are worth trusting:
+  //   1. the container's own text tracks — the host reads them out of the
+  //      stream it is already proxying, so they work even when the server
+  //      answers a subtitle request with an empty WebVTT;
+  //   2. text tracks the server serves as files;
+  //   3. bitmap tracks (PGS, VOBSUB), listed but not playable here: hiding
+  //      them would make a library with only PGS look like it has no Chinese
+  //      subtitle at all.
+  const out: SubtitleTrack[] = embeddedSubtitleTracks(streamURL);
+  if (!source) return out;
   const sourceId = text(source.Id);
-  const out: SubtitleTrack[] = [];
   const streams = source.MediaStreams || [];
   for (const stream of streams) {
     if (text(stream.Type).toLowerCase() !== "subtitle") continue;
-    // Bitmap subtitles (PGS, VOBSUB) cannot be drawn as text by the host.
-    if (stream.IsTextSubtitleStream === false) continue;
     const codec = text(stream.Codec).toLowerCase();
-    if (codec === "pgssub" || codec === "dvdsub" || codec === "dvbsub" || codec === "hdmv_pgs_subtitle") continue;
+    const bitmap =
+      stream.IsTextSubtitleStream === false ||
+      codec === "pgssub" ||
+      codec === "dvdsub" ||
+      codec === "dvbsub" ||
+      codec === "hdmv_pgs_subtitle";
+    if (bitmap) {
+      out.push({
+        id: "b" + (text(stream.Index) || String(out.length)),
+        label:
+          text(stream.DisplayTitle) || text(stream.Title) || pluginLanguageName(text(stream.Language)) || "字幕",
+        lang: text(stream.Language),
+        format: codec,
+        url: "",
+        unavailable: "图形字幕，这台服务器不能烧录成文字",
+      });
+      if (out.length >= 24) break;
+      continue;
+    }
     let url = text(stream.DeliveryUrl);
     if (url.indexOf("http") !== 0) url = absoluteURL(auth.server, url);
     if (!url) {
@@ -2032,7 +2207,7 @@ export async function resolvePlayable(episodeToken: string, preferredProviderId:
   let subtitles: SubtitleTrack[] = [];
   try {
     const info = await playbackInfo(auth, resolved.episode_id);
-    subtitles = subtitlesOf(auth, resolved.episode_id, info, line.provider_id);
+    subtitles = subtitlesOf(auth, resolved.episode_id, info, line.provider_id, line.url);
   } catch (err) {
     subtitles = [];
   }
@@ -2215,6 +2390,213 @@ interface TmdbMeta {
   poster: string;
   backdrop: string;
   empty: boolean;
+}
+
+// --- 豆瓣 -------------------------------------------------------------------
+//
+// Emby's own metadata is whatever the server scraped, which on a Chinese
+// library is often an English title with an English overview. 豆瓣 fills the
+// Chinese half: the name people know it by, the 简介, who is in it, the score
+// with how many people gave it. It is the mobile rexxar v2 API: no key, no
+// signature, and it answers 200 from this machine while movie.douban.com sends
+// a captcha page. Every request needs 豆瓣's own Referer — without it the API
+// answers 403 or an empty body.
+const DOUBAN_API = "https://m.douban.com/rexxar/api/v2";
+const DOUBAN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DOUBAN_KV_PREFIX = "douban:v1:";
+const DOUBAN_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
+  "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+interface DoubanMeta {
+  id: string;
+  title: string;
+  original: string;
+  intro: string;
+  score: string;
+  scoreCount: number;
+  genres: string[];
+  countries: string[];
+  languages: string[];
+  episodes: number;
+  durations: string;
+  release: string;
+  actors: string[];
+  directors: string[];
+  empty: boolean;
+}
+
+function emptyDoubanMeta(): DoubanMeta {
+  return {
+    id: "", title: "", original: "", intro: "", score: "", scoreCount: 0,
+    genres: [], countries: [], languages: [], episodes: 0, durations: "",
+    release: "", actors: [], directors: [], empty: true,
+  };
+}
+
+function doubanCacheGet(key: string): DoubanMeta | null {
+  try {
+    if (typeof host.kvGet !== "function") return null;
+    const raw = host.kvGet(DOUBAN_KV_PREFIX + key);
+    if (!raw) return null;
+    const hit = JSON.parse(raw) as { at?: number; meta?: DoubanMeta };
+    if (!hit || !hit.meta || !hit.at) return null;
+    if (host.nowMillis() - hit.at > DOUBAN_TTL_MS) return null;
+    return hit.meta.empty ? null : hit.meta;
+  } catch (err) {
+    return null;
+  }
+}
+
+function doubanCacheSet(key: string, meta: DoubanMeta): void {
+  try {
+    if (typeof host.kvSet !== "function") return;
+    host.kvSet(DOUBAN_KV_PREFIX + key, JSON.stringify({ at: host.nowMillis(), meta }));
+  } catch (err) {
+    // A full cache is not a reason to fail a detail page.
+  }
+}
+
+async function doubanGet<T>(path: string): Promise<T | null> {
+  try {
+    const resp = await fetch(DOUBAN_API + path, {
+      headers: {
+        "Referer": "https://m.douban.com/",
+        "User-Agent": DOUBAN_UA,
+        "Accept": "application/json",
+      },
+    });
+    if (!resp.ok) return null;
+    const body = await resp.text();
+    if (!body || body.charAt(0) !== "{") return null;
+    return JSON.parse(body) as T;
+  } catch (err) {
+    return null;
+  }
+}
+
+interface DoubanSearchPayload {
+  subjects?: { items?: Array<{ target?: { id?: string; title?: string; card_subtitle?: string; rating?: { value?: number; count?: number } } }> };
+  types?: Array<{ type?: string }>;
+}
+
+// doubanNormalize strips what makes two titles differ for no reason: spaces,
+// punctuation, the 季/篇 suffixes a server adds, and full-width brackets.
+function doubanNormalize(s: string): string {
+  return text(s)
+    .toLowerCase()
+    .replace(/[（(【\[].*?[）)】\]]/g, "")
+    .replace(/[\s:·・,，.。!！?？'"“”‘’\-_/\\]/g, "")
+    .replace(/第[一二三四五六七八九十0-9]+季/g, "")
+    .trim();
+}
+
+function doubanBestHit(items: Array<{ target?: { id?: string; title?: string; card_subtitle?: string; year?: string; rating?: { value?: number; count?: number } } }> | null | undefined, title: string, year: number): { id: string; score: number } | null {
+  const want = doubanNormalize(title);
+  if (!want || !items) return null;
+  type Candidate = { id: string; score: number; yearGap: number };
+  const strict: Candidate[] = [];
+  const loose: Candidate[] = [];
+  for (const entry of items) {
+    const target = entry && entry.target;
+    const id = text(target && target.id);
+    if (!id) continue;
+    const norm = doubanNormalize(text(target && target.title));
+    let rank = 0;
+    if (norm === want) rank = 100;
+    else if (norm.startsWith(want) || want.startsWith(norm)) rank = 70;
+    else if (norm.indexOf(want) >= 0 || want.indexOf(norm) >= 0) rank = 45;
+    else continue;
+    // target.year is the reliable one: card_subtitle often omits it entirely,
+    // and a remake that shares a name is exactly what a year is for.
+    const hitYear = Number(text(target && target.year)) || 0;
+    const gap = year > 0 && hitYear > 0 ? Math.abs(hitYear - year) : 99;
+    if (year > 0 && hitYear > 0) {
+      if (gap <= 1) rank += 60;
+      else if (gap <= 2) rank += 15;
+    }
+    const votes = target && target.rating && target.rating.count ? Number(target.rating.count) : 0;
+    rank += Math.min(10, votes / 200000);
+    const cand = { id, score: rank, yearGap: gap };
+    // A title two years off is a different work; it is only allowed when
+    // nothing in the list can be the one asked for.
+    if (year > 0 && hitYear > 0 && gap > 2) loose.push(cand);
+    else strict.push(cand);
+  }
+  const pool = strict.length > 0 ? strict : loose;
+  let best: Candidate | null = null;
+  for (const cand of pool) {
+    if (!best || cand.score > best.score) best = cand;
+  }
+  return best ? { id: best.id, score: best.score } : null;
+}
+
+async function doubanMetaOf(item: EmbyItem): Promise<DoubanMeta> {
+  const title = text(item.Name);
+  if (!title) return emptyDoubanMeta();
+  const year = item.ProductionYear ? Number(item.ProductionYear) : 0;
+  const isTv = ["series", "season", "episode"].indexOf(text(item.Type).toLowerCase()) >= 0;
+  const cacheKey = (isTv ? "tv|" : "mv|") + title + "|" + String(year);
+  const cached = doubanCacheGet(cacheKey);
+  if (cached) return cached;
+
+  const found = await doubanGet<DoubanSearchPayload>(
+    "/search/subjects?q=" + encodeURIComponent(title) + "&start=0&count=20"
+  );
+  const hit = doubanBestHit(found && found.subjects && found.subjects.items, title, year);
+  if (!hit) {
+    doubanCacheSet(cacheKey, emptyDoubanMeta());
+    return emptyDoubanMeta();
+  }
+
+  const payload = await doubanGet<Record<string, unknown>>((isTv ? "/tv/" : "/movie/") + encodeURIComponent(hit.id));
+  if (!payload) {
+    doubanCacheSet(cacheKey, emptyDoubanMeta());
+    return emptyDoubanMeta();
+  }
+  const meta = emptyDoubanMeta();
+  meta.id = hit.id;
+  meta.title = text(payload.title);
+  meta.original = text(payload.original_title) || text(payload.original_name);
+  meta.intro = text(payload.intro).replace(/\r\n/g, "\n").trim();
+  const rating = payload.rating as { value?: number; count?: number } | undefined;
+  if (rating && rating.value) {
+    meta.score = String(rating.value);
+    meta.scoreCount = rating.count ? Number(rating.count) : 0;
+  }
+  const list = (v: unknown): string[] => {
+    if (!Array.isArray(v)) return [];
+    const out: string[] = [];
+    for (const entry of v) {
+      const s = text(entry);
+      if (s) out.push(s);
+    }
+    return out;
+  };
+  meta.genres = list(payload.genres);
+  meta.countries = list(payload.countries);
+  meta.languages = list(payload.languages);
+  meta.episodes = payload.episodes_count ? Number(payload.episodes_count) : 0;
+  meta.durations = list(payload.durations).join(" / ");
+  meta.release = text(payload.pubdate) || (payload.year ? String(payload.year) : "");
+  const people2 = (v: unknown): string[] => {
+    if (!Array.isArray(v)) return [];
+    const out: string[] = [];
+    for (const entry of v) {
+      const name = text((entry as { name?: string }) && (entry as { name?: string }).name);
+      if (name) out.push(name);
+    }
+    return out;
+  };
+  meta.actors = people2(payload.actors).slice(0, 8);
+  meta.directors = people2(payload.directors).slice(0, 4);
+  meta.empty = !meta.intro && !meta.score && meta.actors.length === 0 && meta.genres.length === 0;
+  doubanCacheSet(cacheKey, meta);
+  return meta;
+}
+
+function hasCJK(s: string): boolean {
+  return /[\u4e00-\u9fff]/.test(s);
 }
 
 const TMDB_IMG = "https://image.tmdb.org/t/p";

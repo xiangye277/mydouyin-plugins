@@ -5,7 +5,7 @@
       "name": "MyEmby",
       "label": "我的 Emby",
       "labelEn": "My Emby",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "author": "xiangye277",
       "description": "把你自己搭的 Emby 媒体库接进 MyDouyin：按库浏览、继续观看、接下来、收藏与全库搜索，原片直连本机解码，也能用一句话在库里找片",
       "descriptionEn": "Bring your own Emby server into MyDouyin: per-library browsing, resume, next up, favorites, library-wide search, AI-style title finding, and direct play with local decoding",
@@ -38,8 +38,8 @@
         "AI Finder"
       ],
       "iconUrl": "https://raw.githubusercontent.com/xiangye277/mydouyin-plugins/main/plugins/emby/icon.png",
-      "downloadUrl": "https://raw.githubusercontent.com/xiangye277/mydouyin-plugins/main/dist/emby-0.5.0.mdp",
-      "sha256": "4c7163edd1be263fc6ed37f450a375fda31ae833c377dc0a7481bc315462bb6b"
+      "downloadUrl": "https://raw.githubusercontent.com/xiangye277/mydouyin-plugins/main/dist/emby-0.6.0.mdp",
+      "sha256": "fdf776bcbf17c0b5c461885733750144c88d1c8536178bf260ef4641602e8005"
     }
   ]
 }

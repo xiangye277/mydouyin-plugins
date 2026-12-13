@@ -20,10 +20,35 @@ declare global {
 		// "plugin" or "".
 		tmdb(): { key: string; source: string } | string;
 		tmdbSave(key: string): void;
+		// mkvTracks lists the audio/embedded-subtitle tracks of an MKV the player
+		// is currently proxying. image=true marks bitmap codecs (PGS/VobSub),
+		// which no server can turn into text — grey them out, do not offer them.
+		// Empty for anything that is not an active MKV proxy route.
+		mkvTracks(streamUrl: string): EmbeddedTrack[];
+		// mkvCues returns the cues parsed so far for trackNum. Only segments
+		// already streamed are covered, so poll during playback instead of
+		// expecting the whole file up front.
+		mkvCues(streamUrl: string, trackNum: number): EmbeddedCue[];
 		getCookieHeader(rawUrl: string): string;
 		importCookie(rawCookie: string, targetUrl?: string): void;
 		clearCookies(): void;
 	};
+}
+
+export interface EmbeddedTrack {
+	num: number;
+	codec: string;
+	name?: string;
+	language?: string;
+	forced?: boolean;
+	default?: boolean;
+	image?: boolean;
+}
+
+export interface EmbeddedCue {
+	startMillis: number;
+	endMillis: number;
+	text: string;
 }
 
 export interface FilterOption {
@@ -229,6 +254,13 @@ export interface LineOption {
 	badges?: string[];
 	/** Secondary line: bitrate, size, container. */
 	note?: string;
+	/** The line's spec, five fields and no more: the picker's second row. */
+	width?: number;
+	height?: number;
+	bitrate?: number;
+	codec?: string;
+	hdr?: string;
+	channels?: string;
 }
 
 export interface SubtitleTrack {
@@ -240,6 +272,30 @@ export interface SubtitleTrack {
 	headers?: Record<string, string>;
 	default?: boolean;
 	forced?: boolean;
+	/** A text track inside the container, by track number: the host reads its
+	 * cues from the stream it is proxying (host.mkvCues). */
+	embedded?: number;
+	/** Listed but not playable, with the reason to print beside it. */
+	unavailable?: string;
+}
+
+/** A subtitle track found in the container, as host.mkvTracks reports it. */
+export interface EmbeddedTrack {
+	num: number;
+	codec: string;
+	name?: string;
+	language?: string;
+	forced?: boolean;
+	default?: boolean;
+	/** Bitmap (PGS, VOBSUB): the host cannot turn it into text. */
+	image?: boolean;
+}
+
+/** One cue of an embedded track, as host.mkvCues reports it. */
+export interface EmbeddedCue {
+	start_ms: number;
+	end_ms: number;
+	text: string;
 }
 
 export interface EpisodeResolve {
