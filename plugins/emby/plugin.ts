@@ -22,20 +22,22 @@ const USER_AGENT = "MyEmby/0.2.0";
 const CLIENT_NAME = "MyDouyin";
 const DEVICE_ID = "mydouyin-emby-0.2.0";
 const VERSION = "0.2.0";
-const DEFAULT_BASE = "http://127.0.0.1:8096";
 const API_TIMEOUT_MS = 12000;
 const IMAGE_WIDTH = 480;
 const MAX_LIMIT = 60;
 const MAX_EPISODES = 2000;
 const VIEWS_TTL_MS = 5 * 60 * 1000;
 const MAX_LIBRARY_CHANNELS = 8;
-const SESSION_SERVER = "emby_server";
-const SESSION_TOKEN = "emby_token";
-const SESSION_USER_ID = "emby_uid";
-const SESSION_USER_NAME = "emby_user";
-const SESSION_SERVER_NAME = "emby_sname";
-const SESSION_QC_SECRET = "emby_qc_secret";
-const SESSION_QC_CODE = "emby_qc_code";
+const SETUP_SERVER = "server";
+const SETUP_USERNAME = "username";
+const SETUP_PASSWORD = "password";
+const SETUP_API_KEY = "apiKey";
+const SETUP_TOKEN = "token";
+const SETUP_USER_ID = "userId";
+const SETUP_USER_NAME = "userName";
+const SETUP_SERVER_NAME = "serverName";
+const SETUP_QC_SECRET = "qcSecret";
+const SETUP_QC_CODE = "qcCode";
 
 const ITEM_FIELDS =
   "Overview,ProductionYear,Genres,CommunityRating,OfficialRating,RunTimeTicks,DateCreated," +
@@ -123,13 +125,6 @@ interface EmbyAuth {
   userId: string;
   userName: string;
   serverName: string;
-}
-
-interface Creds {
-  server: string;
-  user: string;
-  pass: string;
-  token: string;
 }
 
 interface TokenParts {
@@ -269,72 +264,73 @@ function normalizeServer(raw: string): string {
   return value.replace(/\/+$/, "");
 }
 
-function pluginBase(): string {
-  let base = "";
+// setupValues reads the connection form the host keeps for this plugin. The
+// host may hand it back as an object or as a JSON string, so both are accepted.
+function setupValues(): Record<string, string> {
+  let raw: unknown = null;
   try {
-    const cfg = host.config();
-    if (cfg && cfg.baseUrl) base = text(cfg.baseUrl);
+    raw = host.setup();
   } catch (err) {
-    base = "";
+    raw = null;
   }
-  return normalizeServer(base) || DEFAULT_BASE;
-}
-
-function cookieJar(rawURL: string): Record<string, string> {
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw || "{}");
+    } catch (err) {
+      raw = null;
+    }
+  }
   const out: Record<string, string> = {};
-  const header = host.getCookieHeader(rawURL);
-  const parts = text(header).split(";");
-  for (const part of parts) {
-    const item = part.trim();
-    if (!item) continue;
-    const eq = item.indexOf("=");
-    if (eq <= 0) continue;
-    out[item.slice(0, eq).trim()] = safeDecode(item.slice(eq + 1).trim());
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    for (const key of Object.keys(obj)) out[key] = text(obj[key]);
   }
   return out;
 }
 
-function storedAuth(): EmbyAuth | null {
-  const jar = cookieJar(pluginBase());
-  const server = normalizeServer(jar[SESSION_SERVER] || "");
-  const token = text(jar[SESSION_TOKEN]);
+function saveSetup(values: Record<string, string>): void {
+  host.setupSave(values);
+}
+
+function authFromSetup(values: Record<string, string>): EmbyAuth | null {
+  const server = normalizeServer(values[SETUP_SERVER] || "");
+  const token = text(values[SETUP_TOKEN]);
   if (!server || !token) return null;
   return {
     server,
     token,
-    userId: text(jar[SESSION_USER_ID]),
-    userName: text(jar[SESSION_USER_NAME]),
-    serverName: text(jar[SESSION_SERVER_NAME]),
+    userId: text(values[SETUP_USER_ID]),
+    userName: text(values[SETUP_USER_NAME]),
+    serverName: text(values[SETUP_SERVER_NAME]),
   };
 }
 
-function authHint(): string {
-  return (
-    "还没有连接 Emby。点「导入 Cookie」，粘贴下面任意一种：\n" +
-    "· 服务器地址 用户名 密码，例如 http://192.168.1.10:8096 admin 你的密码\n" +
-    "· 只写服务器地址，再用 Emby 网页上的「快速连接」授权\n" +
-    "· 服务器地址 API 密钥，例如 http://nas:8096 0123456789abcdef0123456789abcdef"
-  );
+function connectHint(): string {
+  return "还没有连接 Emby。点右上角「连接服务器」，填服务器地址与账号后点「连接」。";
 }
 
-function requireAuth(): EmbyAuth {
-  const auth = storedAuth();
-  if (!auth) throw new Error(authHint());
+// ensureAuth returns a live session, signing in quietly from the saved form the
+// first time a hook runs after a restart.
+async function ensureAuth(): Promise<EmbyAuth> {
+  const values = setupValues();
+  const ready = authFromSetup(values);
+  if (ready) return ready;
+  const server = normalizeServer(values[SETUP_SERVER] || "");
+  if (!server) throw new Error(connectHint());
+  const apiKey = text(values[SETUP_API_KEY]);
+  const username = text(values[SETUP_USERNAME]);
+  const password = text(values[SETUP_PASSWORD]);
+  let auth: EmbyAuth | null = null;
+  if (apiKey) auth = await loginWithToken(server, apiKey);
+  else if (username && password) auth = await loginWithPassword(server, username, password);
+  if (!auth) throw new Error("Emby 会话已过期。点右上角「连接服务器」重新登录。");
+  saveSetup({
+    [SETUP_TOKEN]: auth.token,
+    [SETUP_USER_ID]: auth.userId,
+    [SETUP_USER_NAME]: auth.userName,
+    [SETUP_SERVER_NAME]: auth.serverName,
+  });
   return auth;
-}
-
-function persistAuth(auth: EmbyAuth): void {
-  host.importCookie(
-    [
-      SESSION_SERVER + "=" + encodeURIComponent(auth.server),
-      SESSION_TOKEN + "=" + encodeURIComponent(auth.token),
-      SESSION_USER_ID + "=" + encodeURIComponent(auth.userId),
-      SESSION_USER_NAME + "=" + encodeURIComponent(auth.userName),
-      SESSION_SERVER_NAME + "=" + encodeURIComponent(auth.serverName),
-      SESSION_QC_SECRET + "=",
-      SESSION_QC_CODE + "=",
-    ].join("; ")
-  );
 }
 
 function authHeader(token: string): string {
@@ -489,24 +485,18 @@ async function loginWithToken(server: string, token: string): Promise<EmbyAuth> 
   };
 }
 
-async function quickConnect(server: string): Promise<EmbyAuth> {
-  const jar = cookieJar(pluginBase());
-  const sameServer = normalizeServer(jar[SESSION_QC_SECRET] ? server : "");
-  let secret = "";
-  let code = "";
-  if (sameServer && normalizeServer(jar[SESSION_SERVER] || sameServer) === server) {
-    secret = text(jar[SESSION_QC_SECRET]);
-    code = text(jar[SESSION_QC_CODE]);
-  }
-
+// quickConnectForm drives Emby's Quick Connect through the connection form: the
+// first submit shows the code, the second one completes the handshake.
+async function quickConnectForm(server: string): Promise<EmbyAuth> {
+  const values = setupValues();
+  let secret = text(values[SETUP_QC_SECRET]);
+  let code = text(values[SETUP_QC_CODE]);
   if (secret) {
     const poll = await rawRequest(server, "", "/QuickConnect/Connect", { secret }, "GET", null);
     if (poll.ok) {
       const state = await readJson<{ Authenticated?: boolean }>(poll);
       if (state.Authenticated) {
-        const resp = await rawRequest(server, "", "/Users/AuthenticateWithQuickConnect", {}, "POST", {
-          Secret: secret,
-        });
+        const resp = await rawRequest(server, "", "/Users/AuthenticateWithQuickConnect", {}, "POST", { Secret: secret });
         if (!resp.ok) throw await httpError(resp, "/Users/AuthenticateWithQuickConnect");
         const out = await readJson<{ User?: { Id?: string; Name?: string }; AccessToken?: string }>(resp);
         const token = text(out.AccessToken);
@@ -522,130 +512,20 @@ async function quickConnect(server: string): Promise<EmbyAuth> {
       }
     }
   }
-
   if (!secret) {
     const init = await rawRequest(server, "", "/QuickConnect/Initiate", {}, "POST", {});
     if (!init.ok) throw await httpError(init, "/QuickConnect/Initiate");
     const out = await readJson<{ Secret?: string; Code?: string }>(init);
     secret = text(out.Secret);
     code = text(out.Code);
-    if (!secret || !code) throw new Error("服务器没有给出快速连接代码，请改用「服务器地址 用户名 密码」");
-    host.importCookie(
-      [SESSION_QC_SECRET + "=" + encodeURIComponent(secret), SESSION_QC_CODE + "=" + encodeURIComponent(code)].join("; ")
-    );
+    if (!secret || !code) throw new Error("服务器没有给出快速连接代码，请改用用户名和密码");
   }
-
+  saveSetup({ [SETUP_SERVER]: server, [SETUP_QC_SECRET]: secret, [SETUP_QC_CODE]: code });
   throw new Error(
-    "已生成快速连接代码 " +
-      code +
-      "。请在 Emby 网页 → 设置 → 快速连接 里输入它并授权，然后回到这里再点一次「保存会话」即可完成连接"
+    "快速连接代码 " + code + "：在 Emby 网页 → 设置 → 快速连接 里输入并授权，然后回来再点一次「连接」即可完成。"
   );
 }
 
-function looksLikeServer(raw: string): boolean {
-  const value = text(raw).toLowerCase();
-  if (!value) return false;
-  if (/^[a-z][a-z0-9+.-]*:\/\//.test(value)) return true;
-  if (/^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(value)) return true;
-  if (value === "localhost" || value.indexOf("localhost:") === 0) return true;
-  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$/.test(value)) return true;
-  return /^[a-z0-9][a-z0-9.-]*:\d+$/.test(value);
-}
-
-function isTokenLike(raw: string): boolean {
-  return /^[A-Za-z0-9_-]{20,}$/.test(text(raw));
-}
-
-function firstText(obj: Record<string, unknown>, keys: string[]): string {
-  for (const key of keys) {
-    const value = text(obj[key]);
-    if (value) return value;
-  }
-  return "";
-}
-
-function parseConnection(rawInput: string): Creds {
-  let source = text(rawInput);
-  if (!source) throw new Error("请粘贴 Emby 连接信息：服务器地址 用户名 密码");
-  if (/^cookie:/i.test(source)) source = source.slice(7).trim();
-
-  if (source.charAt(0) === "{") {
-    let obj: Record<string, unknown> = {};
-    try {
-      obj = JSON.parse(source) as Record<string, unknown>;
-    } catch (err) {
-      throw new Error("连接信息不是有效的 JSON");
-    }
-    const parsed = {
-      server: normalizeServer(firstText(obj, ["server", "serverUrl", "baseUrl", "url", "host"])),
-      user: firstText(obj, ["username", "user", "name"]),
-      pass: firstText(obj, ["password", "pass", "pw"]),
-      token: firstText(obj, ["apiKey", "api_key", "token"]),
-    };
-    return finishCreds(parsed);
-  }
-
-  const plain = source.replace(/\bemby:\/\//gi, "http://").replace(/\bembyserver:\/\//gi, "http://");
-  let parts: string[] = [];
-  if (plain.indexOf("|") >= 0) parts = plain.split("|");
-  else if (/[\r\n]/.test(plain)) parts = plain.split(/[\r\n]+/);
-  else if (plain.indexOf("\t") >= 0) parts = plain.split(/\t+/);
-  else parts = plain.split(/\s+/);
-  parts = parts.map((p) => p.trim()).filter((p) => p.length > 0);
-
-  let server = "";
-  let user = "";
-  let pass = "";
-  let token = "";
-
-  for (let i = 0; i < parts.length; i++) {
-    if (looksLikeServer(parts[i])) {
-      server = parts.splice(i, 1)[0];
-      break;
-    }
-  }
-  if (server) {
-    const inline = /^([a-z][a-z0-9+.-]*:\/\/)([^\/@]+)@(.+)$/i.exec(server);
-    if (inline) {
-      server = inline[1] + inline[3];
-      const info = inline[2];
-      const colon = info.indexOf(":");
-      if (colon > 0) {
-        user = safeDecode(info.slice(0, colon));
-        pass = safeDecode(info.slice(colon + 1));
-      } else {
-        user = safeDecode(info);
-      }
-    }
-  }
-
-  const rest = parts.filter((p) => p.length > 0);
-  if (!user && rest.length >= 2) {
-    user = rest[0];
-    pass = rest[1];
-  } else if (!user && rest.length === 1) {
-    if (isTokenLike(rest[0])) token = rest[0];
-    else user = rest[0];
-  } else if (user && !pass && rest.length === 1) {
-    pass = rest[0];
-  }
-  return finishCreds({ server, user, pass, token });
-}
-
-function finishCreds(creds: Creds): Creds {
-  let server = normalizeServer(creds.server);
-  if (!server) {
-    const previous = storedAuth();
-    if (previous) server = previous.server;
-  }
-  if (!server) throw new Error("还需要服务器地址，例如：http://192.168.1.10:8096 admin 密码");
-  const user = text(creds.user);
-  const pass = text(creds.pass);
-  const token = text(creds.token);
-  if (!token && !user) return { server, token: "", user: "", pass: "" };
-  if (!token && !pass) throw new Error("还需要密码，例如：http://192.168.1.10:8096 admin 密码");
-  return { server, user, pass, token };
-}
 
 function imageURL(auth: EmbyAuth, item: EmbyItem, kind: string, width: number): string {
   let itemId = item.Id;
@@ -1102,7 +982,7 @@ function libraryChannel(view: EmbyView, genres: string[]): ChannelSpec {
 }
 
 async function dynamicChannels(): Promise<ChannelSpec[]> {
-  const auth = storedAuth();
+  const auth = authFromSetup(setupValues());
   if (!auth) return staticChannels();
   const cacheKey = auth.server + "|" + auth.userId;
   if (viewCache && viewCache.key === cacheKey && host.nowMillis() - viewCache.at < VIEWS_TTL_MS) {
@@ -1138,27 +1018,56 @@ export async function channels(): Promise<ChannelSpec[]> {
   return dynamicChannels();
 }
 
-export async function importCookie(raw: string): Promise<void> {
-  const creds = parseConnection(raw);
-  // Reuse the saved session when the box is submitted without new credentials.
-  if (!creds.token && !creds.user) {
-    const auth = await quickConnect(creds.server);
-    persistAuth(auth);
-    return;
+export async function connect(values: Record<string, string>): Promise<void> {
+  const server = normalizeServer(values[SETUP_SERVER] || "");
+  if (!server) throw new Error("请填写 Emby 服务器地址，例如 http://192.168.1.10:8096");
+  const username = text(values[SETUP_USERNAME]);
+  const password = text(values[SETUP_PASSWORD]);
+  const apiKey = text(values[SETUP_API_KEY]);
+  let auth: EmbyAuth;
+  if (apiKey) {
+    auth = await loginWithToken(server, apiKey);
+  } else if (username || password) {
+    if (!username || !password) throw new Error("用户名和密码要一起填，或者改用 API 密钥");
+    auth = await loginWithPassword(server, username, password);
+  } else {
+    auth = await quickConnectForm(server);
   }
-  const auth = creds.user ? await loginWithPassword(creds.server, creds.user, creds.pass) : await loginWithToken(creds.server, creds.token);
-  persistAuth(auth);
   viewCache = null;
+  saveSetup({
+    [SETUP_SERVER]: server,
+    [SETUP_USERNAME]: username,
+    [SETUP_PASSWORD]: password,
+    [SETUP_API_KEY]: apiKey,
+    [SETUP_TOKEN]: auth.token,
+    [SETUP_USER_ID]: auth.userId,
+    [SETUP_USER_NAME]: auth.userName,
+    [SETUP_SERVER_NAME]: auth.serverName,
+    [SETUP_QC_SECRET]: "",
+    [SETUP_QC_CODE]: "",
+  });
 }
 
 export async function logout(): Promise<void> {
-  host.clearCookies();
   viewCache = null;
+  saveSetup({
+    [SETUP_TOKEN]: "",
+    [SETUP_USER_ID]: "",
+    [SETUP_USER_NAME]: "",
+    [SETUP_SERVER_NAME]: "",
+    [SETUP_QC_SECRET]: "",
+    [SETUP_QC_CODE]: "",
+  });
 }
 
 export async function authStatus(): Promise<AuthInfo> {
-  const auth = storedAuth();
-  if (!auth) return { signed_in: false };
+  const values = setupValues();
+  const auth = authFromSetup(values);
+  if (!auth) {
+    const user = text(values[SETUP_USERNAME]);
+    if (!text(values[SETUP_SERVER])) return { signed_in: false };
+    return { signed_in: false, nickname: user ? user + " · 待连接" : "待连接" };
+  }
   const serverLabel = auth.serverName || auth.server.replace(/^https?:\/\//i, "");
   const nickname = auth.userName ? auth.userName + " · " + serverLabel : serverLabel;
   return { signed_in: true, user_id: auth.userId, nickname };
@@ -1172,7 +1081,7 @@ interface ShelfDef {
 }
 
 export async function homeFeed(_cursor: string): Promise<HomeFeed> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   const shelves: ShelfDef[] = [
     {
       id: "resume",
@@ -1362,7 +1271,7 @@ function filterList(status: string, favoritesOnly: boolean): string[] {
 }
 
 export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   const page = Math.max(1, Number(q.page || 1));
   const limit = Math.min(MAX_LIMIT, Math.max(1, Number(q.limit || 24)));
   const start = (page - 1) * limit;
@@ -1413,7 +1322,7 @@ export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
 }
 
 export async function suggest(prefix: string): Promise<Suggestion[]> {
-  const auth = storedAuth();
+  const auth = authFromSetup(setupValues());
   const query = text(prefix);
   if (!auth || query.length === 0) return [];
   try {
@@ -1439,7 +1348,7 @@ export async function suggest(prefix: string): Promise<Suggestion[]> {
 }
 
 export async function detail(variantID: string): Promise<WorkDetail> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   const ref = parseVariant(variantID);
   const item = await getItem(auth, ref.kind === "season" ? ref.seriesId : ref.itemId);
   const card = itemToCard(auth, item);
@@ -1549,7 +1458,7 @@ async function collectEpisodes(auth: EmbyAuth, ref: VariantRef): Promise<Episode
 }
 
 export async function episodes(variantID: string, offset: number, limit: number): Promise<EpisodePage> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   const ref = parseVariant(variantID);
   const start = Math.max(0, Number(offset || 0));
   const size = Math.min(MAX_LIMIT, Math.max(1, Number(limit || 30)));
@@ -1565,12 +1474,12 @@ export async function episodes(variantID: string, offset: number, limit: number)
 }
 
 export async function allEpisodes(variantID: string): Promise<EpisodeItem[]> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   return collectEpisodes(auth, parseVariant(variantID));
 }
 
 export async function resolveEpisode(episodeToken: string): Promise<EpisodeResolve> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   const token = decodeToken(episodeToken);
   if (!token.itemId) throw new Error("这条没有可播放的地址，请回到详情页重新点播");
 
@@ -1610,7 +1519,7 @@ export async function resolveEpisode(episodeToken: string): Promise<EpisodeResol
 }
 
 export async function resolveLine(ticket: string): Promise<LineOption> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   const pieces = text(ticket).split("|");
   const itemId = text(pieces[0]);
   const provider = text(pieces[1]);
@@ -1622,7 +1531,7 @@ export async function resolveLine(ticket: string): Promise<LineOption> {
 }
 
 export async function resolvePlayable(episodeToken: string, preferredProviderId: string): Promise<ResolvedStream> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   const resolved = await resolveEpisode(episodeToken);
   const line = chooseLine(resolved.lines, preferredProviderId);
   if (!line || !line.url) throw new Error("这条线路没有可用的播放地址");
@@ -1712,7 +1621,7 @@ function keywordsOf(prompt: string): string[] {
 }
 
 export async function aiSearch(prompt: string, emitDelta?: (chunk: string) => void): Promise<AISearchResult> {
-  const auth = requireAuth();
+  const auth = await ensureAuth();
   const emit = (chunk: string) => {
     if (emitDelta) emitDelta(chunk);
   };

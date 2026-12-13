@@ -1,6 +1,6 @@
 {
   "id": "emby",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "name": "MyEmby",
   "label": "我的 Emby",
   "aliases": [
@@ -29,7 +29,7 @@
     "search",
     "suggest",
     "ai_search",
-    "cookie_auth"
+    "setup"
   ],
   "channels": [
     {
@@ -199,6 +199,37 @@
     "评分最高的剧集",
     "周星驰"
   ],
+  "setup": {
+    "title": "连接 Emby 服务器",
+    "hint": "填服务器地址与 Emby 账号，点「连接」。留空账号密码则走 Emby 快速连接：先在网页端授权，再点一次「连接」。",
+    "submitLabel": "连接",
+    "fields": [
+      {
+        "key": "server",
+        "label": "服务器地址",
+        "placeholder": "http://192.168.1.10:8096",
+        "required": true,
+        "hint": "局域网填内网地址，外网填域名。自签名 https 证书不被接受，请用 http"
+      },
+      {
+        "key": "username",
+        "label": "用户名",
+        "placeholder": "Emby 账号"
+      },
+      {
+        "key": "password",
+        "label": "密码",
+        "kind": "password",
+        "placeholder": "Emby 密码"
+      },
+      {
+        "key": "apiKey",
+        "label": "API 密钥（可选）",
+        "kind": "password",
+        "placeholder": "填了就优先用密钥登录"
+      }
+    ]
+  },
   "open": {
     "idPattern": "^[0-9a-fA-F]{32}$",
     "idQueryParams": [

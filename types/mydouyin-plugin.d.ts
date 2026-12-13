@@ -10,6 +10,11 @@ declare global {
 		nowMillis(): number;
 		kvGet(key: string): string | undefined;
 		kvSet(key: string, value: string | null | undefined): void;
+		// setup reads the connection form the host keeps for this plugin:
+		// the values the user submitted through manifest.setup, plus whatever
+		// the plugin added with setupSave. An empty string clears a key.
+		setup(): Record<string, string> | string;
+		setupSave(values: Record<string, string>): void;
 		getCookieHeader(rawUrl: string): string;
 		importCookie(rawCookie: string, targetUrl?: string): void;
 		clearCookies(): void;
@@ -32,6 +37,22 @@ export interface ChannelSpec {
 	title: string;
 	kind: "shelves" | "grid" | "short_feed";
 	filters?: FilterGroup[];
+}
+
+export interface SetupField {
+	key: string;
+	label: string;
+	placeholder?: string;
+	hint?: string;
+	kind?: "text" | "password";
+	required?: boolean;
+}
+
+export interface SetupSpec {
+	title?: string;
+	hint?: string;
+	submitLabel?: string;
+	fields: SetupField[];
 }
 
 export interface CatalogCard {
@@ -213,6 +234,7 @@ export interface AuthInfo {
 }
 
 export interface PluginHooks {
+	connect?(values: Record<string, string>): Promise<void> | void;
 	channels?(): Promise<ChannelSpec[]> | ChannelSpec[];
 	homeFeed?(cursor: string): Promise<HomeFeed>;
 	browseCatalog?(q: BrowseQuery): Promise<BrowsePage>;
