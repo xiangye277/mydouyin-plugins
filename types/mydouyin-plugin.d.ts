@@ -82,6 +82,8 @@ export interface CatalogCard {
 	heat_value?: number;
 	score?: string;
 	playable?: boolean;
+	/** How much of this title has been watched, 0..1; a 继续观看 row draws it. */
+	progress?: number;
 }
 
 export interface FeedSection {

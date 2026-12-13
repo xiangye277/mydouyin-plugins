@@ -711,10 +711,15 @@ function episodeNumbers(item: EmbyItem): { season: number; number: number } {
   return { season, number };
 }
 
+// episodeBadge is one shape everywhere: 第N季·第M集 when the show has seasons,
+// 第M集 otherwise. Emby's own "S01E05" reads as a release name, not as a
+// library label, and the window is consistent about 第…集.
 function episodeBadge(item: EmbyItem): string {
+  // A movie is not episode one of anything: only real episodes carry 第…集.
+  if (text(item.Type).toLowerCase() !== "episode") return "";
   const { season, number } = episodeNumbers(item);
-  if (season > 0 && number > 0) return "S" + pad2(season) + "E" + pad2(number);
-  if (number > 0) return "第 " + String(number) + " 集";
+  if (season > 0 && number > 0) return "第" + String(season) + "季·第" + String(number) + "集";
+  if (number > 0) return "第" + String(number) + "集";
   return "";
 }
 
@@ -778,7 +783,19 @@ function itemToCard(auth: EmbyAuth, item: EmbyItem): CatalogCard {
     description: text(item.Overview),
     score: item.CommunityRating ? Number(item.CommunityRating).toFixed(1) : "",
     playable: true,
+    progress: watchProgress(item),
   };
+}
+
+// watchProgress is how far into this item the account is, 0..1, from the
+// server's own position; 0 when it has never been played or the length is
+// unknown. A 继续观看 row draws its bar from this.
+function watchProgress(item: EmbyItem): number {
+  const pos = item.UserData && item.UserData.PlaybackPositionTicks ? Number(item.UserData.PlaybackPositionTicks) : 0;
+  const total = item.RunTimeTicks ? Number(item.RunTimeTicks) : 0;
+  if (pos <= 0 || total <= 0) return 0;
+  const share = pos / total;
+  return share > 0 && share < 1 ? share : 0;
 }
 
 function episodeCard(auth: EmbyAuth, item: EmbyItem): CatalogCard {
@@ -788,10 +805,11 @@ function episodeCard(auth: EmbyAuth, item: EmbyItem): CatalogCard {
   card.work_id = item.SeriesId;
   card.title = text(item.SeriesName) || text(item.Name) || card.title;
   card.content_kind = "series";
+  // A series card says which episode and its name; how far in is the card's
+  // progress, which a 继续观看 row draws as a bar instead of a sentence.
   const badge = episodeBadge(item);
   const name = text(item.Name);
-  const state = watchState(item);
-  card.remarks = [badge, name, state].filter((part) => part.length > 0).join(" · ");
+  card.remarks = [badge, name].filter((part) => part.length > 0).join(" · ");
   return card;
 }
 
@@ -1364,15 +1382,17 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
       title: "继续观看",
       subtitle: "看到一半的电影与剧集",
       load: async () => {
-        const page = await queryItems(auth, {
-          recursive: true,
-          includeTypes: ["Movie", "Episode"],
-          filters: ["IsResumed"],
-          sortBy: "DatePlayed",
-          sortOrder: "Descending",
-          limit: 12,
-        });
-        return page.Items || [];
+        // /Items/Resume, not Filters=IsResumed: the filter hands back the
+        // parent series with zeroed UserData, while this endpoint returns the
+        // episode that was actually stopped, with its position and runtime —
+        // which is what the row's progress bar is drawn from.
+        const resp = await apiJSON<{ Items?: EmbyItem[] }>(
+          auth,
+          "/Users/" + encodeURIComponent(auth.userId) + "/Items/Resume",
+          { Limit: 14, MediaTypes: "Video", Fields: ITEM_FIELDS, EnableImageTypes: "Primary,Backdrop,Thumb" },
+          "GET"
+        );
+        return resp.Items || [];
       },
     },
     {
@@ -1509,12 +1529,22 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
     if (result.items.length === 0) continue;
     const shown = result.items.slice(0, result.shelf.type === "hero" ? 8 : 20);
     if (result.shelf.type !== "hero") await prefetchCounts(auth, shown);
+    // Two resumed episodes of one series both map to that series' card; a
+    // 继续观看 row must not show the same poster twice.
+    const seenCards = new Set<string>();
+    const cards: CatalogCard[] = [];
+    for (const item of shown) {
+      const card = episodeCard(auth, item);
+      if (!card.id || seenCards.has(card.id)) continue;
+      seenCards.add(card.id);
+      cards.push(card);
+    }
     const section: FeedSection = {
       id: result.shelf.id,
       type: result.shelf.type,
       title: result.shelf.title,
       subtitle: result.shelf.subtitle,
-      cards: shown.map((item) => episodeCard(auth, item)),
+      cards,
     };
     if (result.shelf.more) section.more = result.shelf.more;
     sections.push(section);
