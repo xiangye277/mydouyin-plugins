@@ -1,0 +1,215 @@
+{
+  "id": "emby",
+  "version": "0.2.0",
+  "name": "MyEmby",
+  "label": "我的 Emby",
+  "aliases": [
+    "embyserver",
+    "我的emby",
+    "emby库",
+    "影视库"
+  ],
+  "group": "vod_drama",
+  "accentColor": "#52B54B",
+  "entry": "plugin.ts",
+  "icon": "icon.svg",
+  "iconPng": "icon.png",
+  "searchHint": "搜你 Emby 库里的电影、剧集、合集，或直接描述想看的剧情…",
+  "network": {
+    "baseUrl": "http://127.0.0.1:8096",
+    "proxyPolicy": "direct",
+    "allowedHosts": [
+      "*"
+    ]
+  },
+  "capabilities": [
+    "home",
+    "catalog",
+    "detail",
+    "search",
+    "suggest",
+    "ai_search",
+    "cookie_auth"
+  ],
+  "channels": [
+    {
+      "id": "home",
+      "title": "首页",
+      "kind": "shelves"
+    },
+    {
+      "id": "library",
+      "title": "全部影片",
+      "kind": "grid",
+      "filters": [
+        {
+          "key": "status",
+          "label": "观看状态",
+          "options": [
+            {
+              "value": "",
+              "label": "全部"
+            },
+            {
+              "value": "unplayed",
+              "label": "未看"
+            },
+            {
+              "value": "inprogress",
+              "label": "在看"
+            },
+            {
+              "value": "played",
+              "label": "已看"
+            },
+            {
+              "value": "favorite",
+              "label": "收藏"
+            }
+          ]
+        },
+        {
+          "key": "sort",
+          "label": "排序",
+          "options": [
+            {
+              "value": "recent",
+              "label": "最近添加"
+            },
+            {
+              "value": "name",
+              "label": "名称"
+            },
+            {
+              "value": "rating",
+              "label": "评分"
+            },
+            {
+              "value": "year",
+              "label": "年份"
+            },
+            {
+              "value": "runtime",
+              "label": "时长"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "favorites",
+      "title": "我的收藏",
+      "kind": "grid",
+      "filters": [
+        {
+          "key": "sort",
+          "label": "排序",
+          "options": [
+            {
+              "value": "recent",
+              "label": "最近添加"
+            },
+            {
+              "value": "name",
+              "label": "名称"
+            },
+            {
+              "value": "rating",
+              "label": "评分"
+            },
+            {
+              "value": "year",
+              "label": "年份"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "id": "auto",
+      "name": "智能优选",
+      "providerId": ""
+    },
+    {
+      "id": "direct",
+      "name": "原片直连",
+      "providerId": "direct"
+    },
+    {
+      "id": "transcode",
+      "name": "服务器转码",
+      "providerId": "transcode"
+    }
+  ],
+  "catalogFilters": [
+    {
+      "key": "status",
+      "label": "观看状态",
+      "options": [
+        {
+          "value": "",
+          "label": "全部"
+        },
+        {
+          "value": "unplayed",
+          "label": "未看"
+        },
+        {
+          "value": "inprogress",
+          "label": "在看"
+        },
+        {
+          "value": "played",
+          "label": "已看"
+        },
+        {
+          "value": "favorite",
+          "label": "收藏"
+        }
+      ]
+    },
+    {
+      "key": "sort",
+      "label": "排序",
+      "options": [
+        {
+          "value": "recent",
+          "label": "最近添加"
+        },
+        {
+          "value": "name",
+          "label": "名称"
+        },
+        {
+          "value": "rating",
+          "label": "评分"
+        },
+        {
+          "value": "year",
+          "label": "年份"
+        }
+      ]
+    }
+  ],
+  "aiExamplePrompts": [
+    "诺兰的科幻片",
+    "类似沙丘的电影",
+    "评分最高的剧集",
+    "周星驰"
+  ],
+  "open": {
+    "idPattern": "^[0-9a-fA-F]{32}$",
+    "idQueryParams": [
+      "id",
+      "itemId",
+      "ItemId"
+    ],
+    "searchQueryParams": [
+      "q",
+      "query",
+      "searchTerm"
+    ]
+  }
+}

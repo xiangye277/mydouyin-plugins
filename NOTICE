@@ -1,0 +1,11 @@
+MyDouyin Plugin Market Source
+Copyright 2026 xiangye277
+
+This repository publishes the MyEmby plugin for MyDouyin.
+
+The plugin contract it implements -- the hook names, the TypeScript type
+declarations in types/mydouyin-plugin.d.ts, the manifest schema and the .mdp
+archive layout -- is defined by MyDouyin (https://github.com/margbug01/MyDouyin,
+Apache License 2.0). Those files are reused here under that license.
+
+Everything under plugins/emby is original work for this plugin.
