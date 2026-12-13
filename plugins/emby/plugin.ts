@@ -54,6 +54,7 @@ const ITEM_FIELDS =
   "Taglines,OriginalTitle,PremiereDate,EndDate,Status,ProductionLocations";
 
 interface EmbyUserData {
+  PlayCount?: number;
   Played?: boolean;
   PlaybackPositionTicks?: number;
   IsFavorite?: boolean;
@@ -1468,7 +1469,9 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
     },
     {
       id: "favorites",
-      type: "shelf",
+      // 双排海报墙: a collection is finite and worth seeing at once, so it is a
+      // wall of two rows rather than a rail to scroll.
+      type: "wall2",
       title: "我的收藏",
       subtitle: "在 Emby 里标了收藏的影片",
       more: "favorites",
@@ -1486,7 +1489,9 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
     },
     {
       id: "toprated",
-      type: "rank",
+      // 超大列表: one film at 62% of the column and five rows beside it. Ten
+      // rows of type said "a list"; a lead picture says "watch this one".
+      type: "spotlight",
       title: "高分片单",
       subtitle: "库里评分最高的电影",
       more: "movies_all",
@@ -1517,6 +1522,64 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
           limit: 20,
         });
         return page.Items || [];
+      },
+    },
+    {
+      id: "most_played",
+      // 剧集 Top 10: the numbers are the block, so the rank is printed over
+      // the poster. PlayCount is what this server actually counted, which is a
+      // different question from the rating.
+      type: "top10",
+      title: "看最多的十部",
+      subtitle: "你在这台服务器上真正看完的",
+      load: async () => {
+        const page = await queryItems(auth, {
+          recursive: true,
+          includeTypes: ["Series", "Movie"],
+          sortBy: "PlayCount",
+          sortOrder: "Descending",
+          filters: ["IsPlayed"],
+          limit: 10,
+        });
+        const items = page.Items || [];
+        return items.slice(0, 10);
+      },
+    },
+    {
+      id: "recently_watched",
+      // 海报拼贴: five posters at two heights. The slice is 最近看过, which is
+      // not 继续观看 — these are finished, and a collage says so.
+      type: "collage",
+      title: "最近看过",
+      subtitle: "刚刚看完的几部",
+      load: async () => {
+        const page = await queryItems(auth, {
+          recursive: true,
+          includeTypes: ["Movie", "Series"],
+          sortBy: "DatePlayed",
+          sortOrder: "Descending",
+          filters: ["IsPlayed"],
+          limit: 5,
+        });
+        return (page.Items || []).slice(0, 5);
+      },
+    },
+    {
+      id: "rating_board",
+      // 紧凑排行榜: twenty names in the height a poster shelf needs for three.
+      type: "rankcompact",
+      title: "全库评分榜",
+      subtitle: "按 Emby 收录的社区评分",
+      more: "library",
+      load: async () => {
+        const page = await queryItems(auth, {
+          recursive: true,
+          includeTypes: ["Movie", "Series"],
+          sortBy: "CommunityRating",
+          sortOrder: "Descending",
+          limit: 20,
+        });
+        return (page.Items || []).filter((item) => (item.CommunityRating || 0) > 0);
       },
     },
   ];
@@ -1804,6 +1867,14 @@ export async function detail(variantID: string): Promise<WorkDetail> {
   } catch (err) {
     chinese = emptyDoubanMeta();
   }
+  // IMDb and 烂番茄 run beside both: they answer a different question ("is it
+  // any good, by the two indexes the rest of the world quotes").
+  let scores = emptyScoreMeta();
+  try {
+    scores = await scoreMetaOf(item);
+  } catch (err) {
+    scores = emptyScoreMeta();
+  }
   if (!meta.empty) {
     if (!description && meta.overview) description = meta.overview;
     if (card.poster_url === "" && meta.poster) card.poster_url = meta.poster;
@@ -1893,6 +1964,25 @@ export async function detail(variantID: string): Promise<WorkDetail> {
     if (chinese.genres.length > 0 && (!result.keywords || result.keywords.length === 0)) {
       result.keywords = chinese.genres.slice(0, 6);
     }
+  }
+  if (!scores.empty) {
+    // Labelled, never merged into one number: 豆瓣 8.1 and IMDb 7.4 are two
+    // answers, and a reader deciding what to watch deserves to see which is
+    // which. 烂番茄 carries its audience score beside the critics' one, since
+    // the two disagreeing is the interesting part.
+    const seen = new Set<string>();
+    for (const f of result.facts || []) seen.add(f.label);
+    const scoreFacts: FactItem[] = [];
+    if (scores.imdb) scoreFacts.push({ label: "IMDb", value: scores.imdb + " / 10" });
+    if (scores.tomato) {
+      scoreFacts.push({
+        label: "烂番茄",
+        value: scores.audience ? scores.tomato + "（观众 " + scores.audience + "）" : scores.tomato,
+      });
+    }
+    if (scores.english) scoreFacts.push({ label: "原名", value: scores.english });
+    const fresh = scoreFacts.filter((f) => !seen.has(f.label));
+    if (fresh.length > 0) result.facts = (result.facts || []).concat(fresh);
   }
   if (recommendations.length > 0) result.recommendations = recommendations;
   return result;
@@ -2597,6 +2687,195 @@ async function doubanMetaOf(item: EmbyItem): Promise<DoubanMeta> {
 
 function hasCJK(s: string): boolean {
   return /[\u4e00-\u9fff]/.test(s);
+}
+
+// --- 评分：IMDb 与烂番茄 ----------------------------------------------------
+//
+// Neither 豆瓣 nor TMDB answers "what does IMDb give it" or "what does Rotten
+// Tomatoes say", and both are things people check before pressing play. OMDb
+// would answer both in one call but needs a key; these two do not:
+//
+//   IMDb           Cinemeta (Stremio's public metadata mirror, v3, no key)
+//                   search by name -> imdb_id -> /meta/... -> imdbRating
+//   烂番茄           rottentomatoes.com itself: the page carries its own scores
+//                   as JSON (criticsScore / audienceScore), no key, no API
+//
+// Cinemeta also gives the English name, which is what the 烂番茄 slug is built
+// from — a Chinese-only title has no slug of its own.
+const CINEMETA = "https://v3-cinemeta.strem.io";
+const RT_BASE = "https://www.rottentomatoes.com";
+const RATINGS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const RATINGS_KV_PREFIX = "ratings:v1:";
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+interface ScoreMeta {
+  imdb: string;
+  imdbId: string;
+  imdbVotes: number;
+  english: string;
+  tomato: string;
+  audience: string;
+  rtYear: number;
+  empty: boolean;
+}
+
+function emptyScoreMeta(): ScoreMeta {
+  return { imdb: "", imdbId: "", imdbVotes: 0, english: "", tomato: "", audience: "", rtYear: 0, empty: true };
+}
+
+function scoresCacheGet(key: string): ScoreMeta | null {
+  try {
+    if (typeof host.kvGet !== "function") return null;
+    const raw = host.kvGet(RATINGS_KV_PREFIX + key);
+    if (!raw) return null;
+    const hit = JSON.parse(raw) as { at?: number; meta?: ScoreMeta };
+    if (!hit || !hit.meta || !hit.at) return null;
+    if (host.nowMillis() - hit.at > RATINGS_TTL_MS) return null;
+    return hit.meta;
+  } catch (err) {
+    return null;
+  }
+}
+
+function scoresCacheSet(key: string, meta: ScoreMeta): void {
+  try {
+    if (typeof host.kvSet !== "function") return;
+    host.kvSet(RATINGS_KV_PREFIX + key, JSON.stringify({ at: host.nowMillis(), meta }));
+  } catch (err) {
+    // A full cache is not a reason to slow a detail page down.
+  }
+}
+
+async function textOf(url: string): Promise<string> {
+  try {
+    const resp = await fetch(url, {
+      headers: { "User-Agent": BROWSER_UA, "Accept": "application/json,text/html;q=0.9,*/*;q=0.8" },
+    });
+    if (!resp.ok) return "";
+    return await resp.text();
+  } catch (err) {
+    return "";
+  }
+}
+
+interface CinemetaSearch {
+  metas?: Array<{ imdb_id?: string; name?: string; releaseInfo?: string; type?: string }>;
+}
+
+// pickCinemeta keeps the closest year: a search for 蜘蛛侠 answers the 2026 film
+// first, and the 2002 one is what a library holding 2002 wants.
+function pickCinemeta(metas: Array<{ imdb_id?: string; name?: string; releaseInfo?: string; type?: string }> | null | undefined, year: number): { id: string; name: string; year: number } | null {
+  if (!metas || metas.length === 0) return null;
+  let best: { id: string; name: string; year: number; rank: number } | null = null;
+  for (const m of metas) {
+    const id = text(m && m.imdb_id);
+    if (!id) continue;
+    const y = Number((text(m && m.releaseInfo).match(/\b(19|20)\d{2}\b/) || [0])[0]) || 0;
+    let rank = 0;
+    if (year > 0 && y > 0) {
+      const gap = Math.abs(y - year);
+      rank = gap === 0 ? 100 : gap === 1 ? 80 : gap <= 3 ? 20 : -gap;
+    }
+    if (!best || rank > best.rank) best = { id, name: text(m && m.name), year: y, rank };
+  }
+  if (!best) return null;
+  if (year > 0 && best.year > 0 && Math.abs(best.year - year) > 3) return null;
+  return { id: best.id, name: best.name, year: best.year };
+}
+
+function rtSlug(name: string): string {
+  return text(name)
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+// rtScores reads the page's own JSON. 烂番茄 ships both scores as a JSON blob
+// inside the HTML, which is the same numbers the page renders, and asks nothing
+// of the caller.
+function rtScores(html: string): { tomato: string; audience: string; year: number } {
+  const out = { tomato: "", audience: "", year: 0 };
+  if (!html) return out;
+  const m = html.match(/"criticsScore":\{[^}]*?"scorePercent":"([^"]+)"/);
+  if (m) out.tomato = m[1];
+  const a = html.match(/"audienceScore":\{[^}]*?"scorePercent":"([^"]+)"/);
+  if (a) out.audience = a[1];
+  const y = html.match(/"releaseYear":"(\d{4})"/) || html.match(/"datePublished":"(\d{4})/);
+  if (y) out.year = Number(y[1]);
+  return out;
+}
+
+async function rottentomatoesFor(name: string, isTv: boolean, year: number): Promise<{ tomato: string; audience: string; year: number }> {
+  const slug = rtSlug(name);
+  if (!slug) return { tomato: "", audience: "", year: 0 };
+  const kind = isTv ? "tv" : "m";
+  // 再上一版是 /m/<slug>；撞名的重拍片要带年份，所以两个都试，认年份。
+  for (const cand of [slug, year > 0 ? slug + "_" + String(year) : ""]) {
+    if (!cand) continue;
+    const html = await textOf(RT_BASE + "/" + kind + "/" + cand);
+    if (!html) continue;
+    const sc = rtScores(html);
+    if (!sc.tomato && !sc.audience) continue;
+    if (year > 0 && sc.year > 0 && Math.abs(sc.year - year) > 1) continue;
+    return sc;
+  }
+  return { tomato: "", audience: "", year: 0 };
+}
+
+async function scoreMetaOf(item: EmbyItem): Promise<ScoreMeta> {
+  const title = text(item.Name);
+  if (!title) return emptyScoreMeta();
+  const year = item.ProductionYear ? Number(item.ProductionYear) : 0;
+  const type = text(item.Type).toLowerCase();
+  const isTv = type === "series" || type === "season" || type === "episode";
+  const cacheKey = (isTv ? "tv|" : "mv|") + title + "|" + String(year);
+  const cached = scoresCacheGet(cacheKey);
+  if (cached) return cached;
+
+  const meta = emptyScoreMeta();
+  // 1. IMDb rating, and the English name the 烂番茄 slug needs.
+  const kind = isTv ? "series" : "movie";
+  const found = await textOf(CINEMETA + "/catalog/" + kind + "/top/search=" + encodeURIComponent(title) + ".json");
+  if (found) {
+    let parsed: CinemetaSearch | null = null;
+    try {
+      parsed = JSON.parse(found) as CinemetaSearch;
+    } catch (err) {
+      parsed = null;
+    }
+    const hit = pickCinemeta(parsed && parsed.metas, year);
+    if (hit) {
+      meta.imdbId = hit.id;
+      meta.english = hit.name;
+      const detail = await textOf(CINEMETA + "/meta/" + kind + "/" + encodeURIComponent(hit.id) + ".json");
+      if (detail) {
+        try {
+          const payload = JSON.parse(detail) as { meta?: { imdbRating?: string; name?: string } };
+          const rating = text(payload.meta && payload.meta.imdbRating);
+          if (rating) meta.imdb = rating;
+          if (!meta.english && payload.meta) meta.english = text(payload.meta.name);
+        } catch (err) {
+          // A malformed meta is just a missing score.
+        }
+      }
+    }
+  }
+  // 2. 烂番茄, by the English name when we have one — a Chinese-only title has
+  //    no slug of its own, so this is skipped rather than guessed.
+  const english = meta.english || (hasCJK(title) ? "" : title);
+  if (english) {
+    const rt = await rottentomatoesFor(english, isTv, year || 0);
+    meta.tomato = rt.tomato;
+    meta.audience = rt.audience;
+    meta.rtYear = rt.year;
+  }
+  meta.empty = !meta.imdb && !meta.tomato && !meta.english;
+  scoresCacheSet(cacheKey, meta);
+  return meta;
 }
 
 const TMDB_IMG = "https://image.tmdb.org/t/p";
