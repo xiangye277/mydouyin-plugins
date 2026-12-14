@@ -22,10 +22,10 @@ import type {
   WorkDetail,
 } from "../../types/mydouyin-plugin";
 
-const USER_AGENT = "MyEmby/0.9.0";
+const USER_AGENT = "MyEmby/0.9.1";
 const CLIENT_NAME = "MyDouyin";
-const DEVICE_ID = "mydouyin-emby-0.9.0";
-const VERSION = "0.9.0";
+const DEVICE_ID = "mydouyin-emby-0.9.1";
+const VERSION = "0.9.1";
 const API_TIMEOUT_MS = 12000;
 const IMAGE_WIDTH = 480;
 const MAX_LIMIT = 60;
@@ -1359,14 +1359,15 @@ function statusFilters(): FilterGroup {
 }
 
 function staticChannels(): ChannelSpec[] {
-  return [
+  const out: ChannelSpec[] = [
     { id: "home", title: "首页", kind: "shelves" },
     { id: "series_all", title: "剧集", kind: "grid", filters: [statusFilters(), sortFilters()] },
     { id: "movies_all", title: "电影", kind: "grid", filters: [statusFilters(), sortFilters()] },
     { id: "library", title: "全部影片", kind: "grid", filters: [statusFilters(), sortFilters()] },
     { id: "favorites", title: "我的收藏", kind: "grid", filters: [sortFilters()] },
-    { id: SETUP_CHANNEL_ID, title: "连接与设置", kind: "grid" },
   ];
+  if (!setupSupported()) out.push({ id: SETUP_CHANNEL_ID, title: "连接与设置", kind: "grid" });
+  return out;
 }
 
 function libraryChannel(view: EmbyView, genres: string[]): ChannelSpec {
@@ -1428,9 +1429,9 @@ async function dynamicChannels(): Promise<ChannelSpec[]> {
     }
     channels.push({ id: "library", title: "全部影片", kind: "grid", filters: [statusFilters(), sortFilters()] });
     channels.push({ id: "favorites", title: "我的收藏", kind: "grid", filters: [sortFilters()] });
-    // 插件契约里没有输入控件，所以「设置」是宿主原生渲染的一页卡片：
-    // 每个字段一张卡，点开是当前值与要粘贴的那一行。
-    channels.push({ id: SETUP_CHANNEL_ID, title: "连接与设置", kind: "grid" });
+    // 宿主没有插件表单时，「设置」只能是宿主原生渲染的一页卡片：每个字段
+    // 一张卡，点开是当前值与要粘贴的那一行；有真表单就不重复放。
+    if (!setupSupported()) channels.push({ id: SETUP_CHANNEL_ID, title: "连接与设置", kind: "grid" });
     viewCache = { key: cacheKey, at: host.nowMillis(), views: usable, channels };
     return channels;
   } catch (err) {

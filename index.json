@@ -5,7 +5,7 @@
       "name": "MyEmby",
       "label": "我的 Emby",
       "labelEn": "My Emby",
-      "version": "0.9.0",
+      "version": "0.9.1",
       "author": "xiangye277",
       "description": "把你自己搭的 Emby 媒体库接进 MyDouyin：按库浏览、继续观看、收藏与全库搜索，原片直连本机解码；详情页与首页按设计稿重排，布局可自行编排，豆瓣与 IMDb、烂番茄评分和弹幕一并带上",
       "descriptionEn": "Bring your own Emby server into MyDouyin: per-library browsing, resume, favorites, library-wide search, and direct play with local decoding; the detail page and home follow the design, the home can be arranged, and Douban, IMDb, Rotten Tomatoes scores come along with danmaku",
@@ -39,8 +39,8 @@
         "AI Finder"
       ],
       "iconUrl": "https://raw.githubusercontent.com/xiangye277/mydouyin-plugins/main/plugins/emby/icon.png",
-      "downloadUrl": "https://raw.githubusercontent.com/xiangye277/mydouyin-plugins/main/dist/emby-0.9.0.mdp",
-      "sha256": "243c10650e60a1822b080a6d47e2966a9b536c18a2424097cbba167f77b6b2ae"
+      "downloadUrl": "https://raw.githubusercontent.com/xiangye277/mydouyin-plugins/main/dist/emby-0.9.1.mdp",
+      "sha256": "09aad9fc698605d5d7c4d9021590d71bf08f9243b5767ecf003116e9b918b3ae"
     }
   ]
 }
