@@ -6,7 +6,6 @@ import type {
   CatalogCard,
   ChannelSpec,
   EpisodeItem,
-  EmbeddedCue,
   EmbeddedTrack,
   EpisodePage,
   EpisodeResolve,
@@ -23,16 +22,15 @@ import type {
   WorkDetail,
 } from "../../types/mydouyin-plugin";
 
-const USER_AGENT = "MyEmby/0.5.0";
+const USER_AGENT = "MyEmby/0.9.0";
 const CLIENT_NAME = "MyDouyin";
-const DEVICE_ID = "mydouyin-emby-0.5.0";
-const VERSION = "0.5.0";
+const DEVICE_ID = "mydouyin-emby-0.9.0";
+const VERSION = "0.9.0";
 const API_TIMEOUT_MS = 12000;
 const IMAGE_WIDTH = 480;
 const MAX_LIMIT = 60;
 const MAX_EPISODES = 2000;
 const VIEWS_TTL_MS = 5 * 60 * 1000;
-const MAX_LIBRARY_CHANNELS = 40;
 const COUNT_TTL_MS = 10 * 60 * 1000;
 const COUNT_PREFETCH_MAX = 14;
 const SETUP_SERVER = "server";
@@ -46,6 +44,7 @@ const SETUP_SERVER_NAME = "serverName";
 const SETUP_QC_SECRET = "qcSecret";
 const SETUP_QC_CODE = "qcCode";
 const SETUP_DANMAKU = "danmaku";
+const SETUP_CHANNEL_ID = "emby_setup";
 const SETUP_TMDB = "tmdb";
 
 const ITEM_FIELDS =
@@ -334,7 +333,11 @@ function setupValues(): Record<string, string> {
 }
 
 function saveSetup(values: Record<string, string>): void {
-  host.setupSave(values);
+  try {
+    if (typeof host.setupSave === "function") host.setupSave(values);
+  } catch (err) {
+    // 官方宿主没有 setupSave；cookie jar 那条路仍然有效。
+  }
 }
 
 function authFromSetup(values: Record<string, string>): EmbyAuth | null {
@@ -350,15 +353,132 @@ function authFromSetup(values: Record<string, string>): EmbyAuth | null {
   };
 }
 
+// 官方 MyDouyin（0.3.13 及以前）没有插件连接表单：manifest.setup 只有定制宿主
+// 才认，host.setup / setupSave 也不存在。cookie jar 是两条宿主都有的持久化
+// 通道，所以登录态同时写一份进去，官方构建用「导入 Cookie」也能完成连接。
+const AUTH_COOKIE_SERVER = "emby_server";
+const AUTH_COOKIE_TOKEN = "emby_token";
+const AUTH_COOKIE_USER_ID = "emby_user_id";
+const AUTH_COOKIE_USER_NAME = "emby_user_name";
+const AUTH_COOKIE_SERVER_NAME = "emby_server_name";
+
+function setupSupported(): boolean {
+  return typeof host.setup === "function" && typeof host.setupSave === "function";
+}
+
+function cookieJar(): Record<string, string> {
+  const out: Record<string, string> = {};
+  let raw = "";
+  try {
+    raw = text(host.getCookieHeader(""));
+  } catch (err) {
+    return out;
+  }
+  for (const part of raw.split(";")) {
+    const at = part.indexOf("=");
+    if (at <= 0) continue;
+    const key = text(part.slice(0, at));
+    if (!key) continue;
+    const value = part.slice(at + 1).trim();
+    try {
+      out[key] = decodeURIComponent(value);
+    } catch (err) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function cookieAuth(): EmbyAuth | null {
+  const jar = cookieJar();
+  const server = normalizeServer(jar[AUTH_COOKIE_SERVER] || "");
+  const token = text(jar[AUTH_COOKIE_TOKEN]);
+  if (!server || !token) return null;
+  return {
+    server,
+    token,
+    userId: text(jar[AUTH_COOKIE_USER_ID]),
+    userName: text(jar[AUTH_COOKIE_USER_NAME]),
+    serverName: text(jar[AUTH_COOKIE_SERVER_NAME]),
+  };
+}
+
+function writeJar(values: Record<string, string>): boolean {
+  const pairs: string[] = [];
+  for (const key of Object.keys(values)) {
+    const value = text(values[key]);
+    if (!key || !value) continue;
+    pairs.push(key + "=" + encodeURIComponent(value));
+  }
+  if (pairs.length === 0) return false;
+  try {
+    host.importCookie(pairs.join("; "));
+    return true;
+  } catch (err) {
+    // 没有 cookie jar 的宿主：连接表单还在，不算致命。
+    return false;
+  }
+}
+
+function saveCookieAuth(auth: EmbyAuth): void {
+  const merged: Record<string, string> = {};
+  const jar = cookieJar();
+  for (const key of Object.keys(jar)) merged[key] = jar[key];
+  merged[AUTH_COOKIE_SERVER] = auth.server;
+  merged[AUTH_COOKIE_TOKEN] = auth.token;
+  merged[AUTH_COOKIE_USER_ID] = auth.userId;
+  merged[AUTH_COOKIE_USER_NAME] = auth.userName;
+  merged[AUTH_COOKIE_SERVER_NAME] = auth.serverName;
+  writeJar(merged);
+}
+
+// saveExtra writes one of the two settings that are not part of the login.
+// Both survive a restart because they ride in the same cookie jar.
+function saveExtra(key: string, value: string): void {
+  // 两条持久化通道同时写：有连接表单的宿主读表单，官方宿主读 cookie jar。
+  if (setupSupported()) saveSetup({ [key]: text(value) });
+  const jar = cookieJar();
+  const name = "emby_" + key;
+  if (text(value)) {
+    jar[name] = text(value);
+  } else {
+    delete jar[name];
+  }
+  if (writeJar(jar)) return;
+  // 没有 cookie jar 的宿主退回插件自己的连接表单。
+  saveSetup({ [key]: text(value) });
+  if (configValue(key) !== text(value)) {
+    throw new Error("这一项没能保存：宿主既不支持 cookie 会话，也不支持插件连接表单");
+  }
+}
+
+// storedAuth is the one answer to "who am I": the connection form first, the
+// cookie jar second, so a stock host and a setup-capable host take the same path.
+function storedAuth(): EmbyAuth | null {
+  return authFromSetup(setupValues()) || cookieAuth();
+}
+
+// configValue reads a setting from the host's connection form first, then from
+// the cookie jar, so a stock host and a form-capable host behave the same.
+function configValue(key: string): string {
+  const fromForm = text(setupValues()[key]);
+  if (fromForm) return fromForm;
+  const jar = cookieJar();
+  return text(jar["emby_" + key]);
+}
+
 function connectHint(): string {
-  return "还没有连接 Emby。点右上角「连接服务器」，填服务器地址与账号后点「连接」。";
+  if (setupSupported()) {
+    return "还没有连接 Emby。点右上角「连接服务器」，填服务器地址与账号后点「连接」。";
+  }
+  return "还没有连接 Emby。打开「导入 Cookie / 账户」，粘贴：服务器地址|API 密钥，或 服务器地址|用户名|密码。";
 }
 
 // ensureAuth returns a live session, signing in quietly from the saved form the
 // first time a hook runs after a restart.
 async function ensureAuth(): Promise<EmbyAuth> {
   const values = setupValues();
-  const ready = authFromSetup(values);
+  const ready = storedAuth();
   if (ready) {
     // A file written by an older build still carries the password; the token is
     // enough, so drop it on the first run that has one.
@@ -375,7 +495,7 @@ async function ensureAuth(): Promise<EmbyAuth> {
   let auth: EmbyAuth | null = null;
   if (apiKey) auth = await loginWithToken(server, apiKey);
   else if (username && password) auth = await loginWithPassword(server, username, password);
-  if (!auth) throw new Error("Emby 会话已过期。点右上角「连接服务器」重新登录。");
+  if (!auth) throw new Error(setupSupported() ? "Emby 会话已过期。点右上角「连接服务器」重新登录。" : "Emby 会话已过期。打开「导入 Cookie」，重新粘贴：服务器地址|API 密钥。");
   saveSetup({
     [SETUP_TOKEN]: auth.token,
     [SETUP_USER_ID]: auth.userId,
@@ -1245,6 +1365,7 @@ function staticChannels(): ChannelSpec[] {
     { id: "movies_all", title: "电影", kind: "grid", filters: [statusFilters(), sortFilters()] },
     { id: "library", title: "全部影片", kind: "grid", filters: [statusFilters(), sortFilters()] },
     { id: "favorites", title: "我的收藏", kind: "grid", filters: [sortFilters()] },
+    { id: SETUP_CHANNEL_ID, title: "连接与设置", kind: "grid" },
   ];
 }
 
@@ -1275,7 +1396,7 @@ function libraryRank(view: EmbyView): number {
 }
 
 async function dynamicChannels(): Promise<ChannelSpec[]> {
-  const auth = authFromSetup(setupValues());
+  const auth = storedAuth();
   if (!auth) return staticChannels();
   const cacheKey = auth.server + "|" + auth.userId;
   if (viewCache && viewCache.key === cacheKey && host.nowMillis() - viewCache.at < VIEWS_TTL_MS) {
@@ -1290,7 +1411,6 @@ async function dynamicChannels(): Promise<ChannelSpec[]> {
         continue;
       }
       usable.push(view);
-      if (usable.length >= MAX_LIBRARY_CHANNELS) break;
     }
     usable.sort((a, b) => {
       const rank = libraryRank(a) - libraryRank(b);
@@ -1308,6 +1428,9 @@ async function dynamicChannels(): Promise<ChannelSpec[]> {
     }
     channels.push({ id: "library", title: "全部影片", kind: "grid", filters: [statusFilters(), sortFilters()] });
     channels.push({ id: "favorites", title: "我的收藏", kind: "grid", filters: [sortFilters()] });
+    // 插件契约里没有输入控件，所以「设置」是宿主原生渲染的一页卡片：
+    // 每个字段一张卡，点开是当前值与要粘贴的那一行。
+    channels.push({ id: SETUP_CHANNEL_ID, title: "连接与设置", kind: "grid" });
     viewCache = { key: cacheKey, at: host.nowMillis(), views: usable, channels };
     return channels;
   } catch (err) {
@@ -1368,6 +1491,11 @@ export async function connect(values: Record<string, string>): Promise<void> {
 
 export async function logout(): Promise<void> {
   viewCache = null;
+  try {
+    host.clearCookies();
+  } catch (err) {
+    // A host without a cookie jar has nothing to clear.
+  }
   saveSetup({
     [SETUP_TOKEN]: "",
     [SETUP_USER_ID]: "",
@@ -1380,15 +1508,141 @@ export async function logout(): Promise<void> {
 
 export async function authStatus(): Promise<AuthInfo> {
   const values = setupValues();
-  const auth = authFromSetup(values);
+  const auth = storedAuth();
   if (!auth) {
     const user = text(values[SETUP_USERNAME]);
-    if (!text(values[SETUP_SERVER])) return { signed_in: false };
+    const server = text(values[SETUP_SERVER]) || text(cookieJar()[AUTH_COOKIE_SERVER]);
+    if (!server) return { signed_in: false };
     return { signed_in: false, nickname: user ? user + " · 待连接" : "待连接" };
   }
   const serverLabel = auth.serverName || auth.server.replace(/^https?:\/\//i, "");
   const nickname = auth.userName ? auth.userName + " · " + serverLabel : serverLabel;
   return { signed_in: true, user_id: auth.userId, nickname };
+}
+
+// importCookie is the stock-host login path: the host's cookie_auth panel hands
+// the pasted text here, we verify it against the server, then keep the token in
+// the cookie jar. Formats:
+//   http://host:8096|API_KEY
+//   http://host:8096|user|password
+//   {"server":"http://host:8096","token":"...","userId":"..."}
+export async function importCookie(raw: string): Promise<void> {
+  const trimmed = text(raw);
+  if (!trimmed) throw new Error("请粘贴 Emby 服务器地址与访问令牌，例如 http://192.168.1.10:8096|API密钥");
+  let server = "";
+  let token = "";
+  let username = "";
+  let password = "";
+  let userId = "";
+  let userName = "";
+  let tmdb = "";
+  let danmaku = "";
+  if (trimmed.charAt(0) === "{") {
+    let parsed: Record<string, unknown>;
+    try {
+      let obj: unknown = JSON.parse(trimmed);
+      if (typeof obj === "string") obj = JSON.parse(obj);
+      parsed = (obj || {}) as Record<string, unknown>;
+    } catch (err) {
+      throw new Error("导入内容不是有效 JSON");
+    }
+    server = text(parsed.server || parsed.Server || parsed.url || parsed.Url);
+    token = text(parsed.token || parsed.Token || parsed.apiKey || parsed.ApiKey);
+    username = text(parsed.username || parsed.Username || parsed.user || parsed.User);
+    password = text(parsed.password || parsed.Password || parsed.pass);
+    userId = text(parsed.userId || parsed.UserId || parsed.id);
+    userName = text(parsed.userName || parsed.UserName || parsed.name);
+    tmdb = text(parsed.tmdb || parsed.Tmdb || parsed.tmdbKey || parsed.TmdbKey);
+    danmaku = text(parsed.danmaku || parsed.Danmaku || parsed.danmu || parsed.Danmu);
+  } else if (looksLikePairs(trimmed)) {
+    // k=v 写法：一次把服务器、账号、TMDB 与弹幕源一起填好，顺序随意。
+    const pairs = parsePairs(trimmed);
+    server = pairs.server || "";
+    token = pairs.token || "";
+    username = pairs.username || "";
+    password = pairs.password || "";
+    tmdb = pairs.tmdb || "";
+    danmaku = pairs.danmaku || "";
+  } else {
+    const parts = trimmed.split("|").map((part) => text(part)).filter((part) => part !== "");
+    if (parts.length < 2) throw new Error("格式：服务器地址|API 密钥，或服务器地址|用户名|密码，或 server=…;token=…");
+    server = parts[0];
+    if (parts.length === 2) {
+      token = parts[1];
+    } else {
+      username = parts[1];
+      password = parts.slice(2).join("|");
+    }
+  }
+  server = normalizeServer(server);
+  const extra: Record<string, string> = {};
+  if (tmdb) extra[SETUP_TMDB] = tmdb;
+  if (danmaku) extra[SETUP_DANMAKU] = danmaku;
+  if (!server) {
+    // 已经登录时只改 TMDB / 弹幕源：不重新登录，也不要求再填服务器。
+    const saved = storedAuth();
+    if (Object.keys(extra).length === 0) {
+      throw new Error("请填写 Emby 服务器地址，例如 http://192.168.1.10:8096");
+    }
+    if (!saved) throw new Error("还没有连接 Emby，先填 server=服务器地址|令牌");
+    for (const key of Object.keys(extra)) saveExtra(key, extra[key]);
+    danmuBaseCache = null;
+    tmdbMetaCache.clear();
+    return;
+  }
+  let auth: EmbyAuth;
+  if (token) auth = await loginWithToken(server, token);
+  else if (username && password) auth = await loginWithPassword(server, username, password);
+  else throw new Error("缺少访问令牌，或用户名与密码");
+  if (userId) auth.userId = userId;
+  if (userName) auth.userName = userName;
+  viewCache = null;
+  danmuBaseCache = null;
+  tmdbMetaCache.clear();
+  saveCookieAuth(auth);
+  for (const key of Object.keys(extra)) saveExtra(key, extra[key]);
+  if (setupSupported()) {
+    const patch: Record<string, string> = {
+      [SETUP_SERVER]: auth.server,
+      [SETUP_TOKEN]: auth.token,
+      [SETUP_USER_ID]: auth.userId,
+      [SETUP_USER_NAME]: auth.userName,
+      [SETUP_SERVER_NAME]: auth.serverName,
+    };
+    for (const key of Object.keys(extra)) patch[key] = extra[key];
+    saveSetup(patch);
+  }
+}
+
+// looksLikePairs tells "server=…;token=…" from a URL with a query string: a
+// URL starts with a scheme, so it is never treated as pairs.
+function looksLikePairs(raw: string): boolean {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return false;
+  return /(^|[;,\s])(server|url|host|token|apikey|api_key|user|username|account|password|pass|pwd|tmdb|danmaku|danmu|dm)\s*=/i.test(raw);
+}
+
+// parsePairs reads "server=…; token=…" (semicolons, commas or newlines), with
+// the aliases people actually type.
+function parsePairs(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const alias: Record<string, string> = {
+    server: "server", url: "server", host: "server", address: "server",
+    token: "token", apikey: "token", "api_key": "token", api: "token", key: "token",
+    user: "username", username: "username", account: "username",
+    password: "password", pass: "password", pwd: "password",
+    tmdb: "tmdb", tmdbkey: "tmdb",
+    danmaku: "danmaku", danmu: "danmaku", dm: "danmaku",
+  };
+  for (const chunk of raw.split(/[;,\n]/)) {
+    const part = chunk.trim();
+    if (!part) continue;
+    const at = part.indexOf("=");
+    if (at <= 0) continue;
+    const key = alias[text(part.slice(0, at)).toLowerCase()];
+    if (!key) continue;
+    out[key] = text(part.slice(at + 1).replace(/^["']|["']$/g, ""));
+  }
+  return out;
 }
 
 const PEOPLE_TTL_MS = 12 * 60 * 60 * 1000;
@@ -1814,6 +2068,10 @@ function filterList(status: string, favoritesOnly: boolean): string[] {
 }
 
 export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
+  // 设置页不需要登录也能看：没连上服务器时，用户就是来填地址的。
+  if (text(q.kind).toLowerCase() === SETUP_CHANNEL_ID && !text(q.query).trim()) {
+    return { cards: setupCards(), page: 1, has_more: false };
+  }
   const auth = await ensureAuth();
   const page = Math.max(1, Number(q.page || 1));
   const limit = Math.min(MAX_LIMIT, Math.max(1, Number(q.limit || 24)));
@@ -1870,7 +2128,7 @@ export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
 }
 
 export async function suggest(prefix: string): Promise<Suggestion[]> {
-  const auth = authFromSetup(setupValues());
+  const auth = storedAuth();
   const query = text(prefix);
   if (!auth || query.length === 0) return [];
   try {
@@ -1895,7 +2153,156 @@ export async function suggest(prefix: string): Promise<Suggestion[]> {
   }
 }
 
+// ---- 连接与设置 -------------------------------------------------------------
+//
+// 插件契约里没有输入框：宿主只画 derive 出来的卡片与详情。所以「设置」做成
+// 一个宿主原生渲染的频道——每个字段一张卡，点开是当前值、状态，以及要粘进
+// 「导入 Cookie」的那一行。所有字段都能一次粘贴，写在 importCookie 里。
+
+interface SetupFieldCard {
+  key: string;
+  title: string;
+  hint: string;
+  value: string;
+  state: string;
+}
+
+function setupFieldCards(): SetupFieldCard[] {
+  const auth = storedAuth();
+  const tmdb = configValue(SETUP_TMDB);
+  const danmaku = configValue(SETUP_DANMAKU);
+  const server = auth ? auth.server : "";
+  const account = auth ? [auth.userName, auth.serverName].filter((part) => part !== "").join(" · ") : "";
+  return [
+    {
+      key: "server",
+      title: "服务器地址",
+      hint: "Emby 的地址与端口，自签名 https 不被接受，请用 http 或受信任证书",
+      value: server || "未填写",
+      state: server ? "已保存" : "必填",
+    },
+    {
+      key: "account",
+      title: "账号与密码",
+      hint: "用户名与密码只用来换令牌；密码不写进本机，令牌加密保存在会话里",
+      value: account || (auth ? "已连接（未返回用户名）" : "未连接"),
+      state: auth ? "已连接" : "未连接",
+    },
+    {
+      key: "token",
+      title: "API 密钥",
+      hint: "也可以代替账号密码：Emby 后台 → 设置 → API 密钥 新建一个",
+      value: auth ? "已保存，长度 " + String(auth.token.length) : "未填写",
+      state: auth ? "已保存" : "可选",
+    },
+    {
+      key: "tmdb",
+      title: "TMDB 密钥（评分 / 剧照 / 演职员）",
+      hint: "留空不影响播放，只是少海报剧照、IMDb 与烂番茄评分",
+      value: tmdb ? "已保存（" + tmdb.slice(0, 4) + "…）" : "未填写",
+      state: tmdb ? "已保存" : "可选",
+    },
+    {
+      key: "danmaku",
+      title: "弹幕源",
+      hint: "留空用内置的两台公共 danmu_api，会自动探活挑一台能用的",
+      value: danmaku || "内置公共弹幕源",
+      state: danmaku ? "自建" : "内置",
+    },
+  ];
+}
+
+function setupCards(): CatalogCard[] {
+  const out: CatalogCard[] = [];
+  for (const field of setupFieldCards()) {
+    out.push({
+      id: "cfg|" + field.key,
+      work_id: "cfg|" + field.key,
+      title: field.title,
+      content_kind: "",
+      poster_url: "",
+      backdrop_url: "",
+      description: field.value,
+      remarks: field.state,
+      playable: false,
+    });
+  }
+  out.push({
+    id: "cfg|how",
+    work_id: "cfg|how",
+    title: "怎么填写",
+    content_kind: "",
+    poster_url: "",
+    description: "打开「导入 Cookie / 账户」，粘贴一行即可，多个字段用分号隔开",
+    remarks: "一次填完",
+    playable: false,
+  });
+  return out;
+}
+
+function setupDetail(key: string): WorkDetail {
+  const fields = setupFieldCards();
+  const field = fields.filter((item) => item.key === key)[0];
+  const card: CatalogCard = {
+    id: "cfg|" + key,
+    work_id: "cfg|" + key,
+    title: field ? field.title : "连接与设置",
+    content_kind: "",
+    playable: false,
+  };
+  const facts: FactItem[] = [];
+  if (field) {
+    facts.push({ label: "当前值", value: field.value });
+    facts.push({ label: "状态", value: field.state });
+  }
+  const lines: string[] = [];
+  if (key === "how") {
+    lines.push("这个插件没有自己的输入框——MyDouyin 的插件契约只给卡片和详情，所以设置也画在这里。");
+    lines.push("打开「导入 Cookie / 账户」，把下面任意一行粘进去，点导入即可。多个字段用分号隔开，顺序随意。");
+    lines.push("只填服务器与 API 密钥：server=http://192.168.1.10:8096; token=你的API密钥");
+    lines.push("用账号密码换令牌：server=http://192.168.1.10:8096; user=用户名; password=密码");
+    lines.push("顺便设好 TMDB 与弹幕源：server=…; token=…; tmdb=你的TMDB密钥; danmaku=https://dm.example.com/654321");
+    lines.push("已经连上以后，只想改 TMDB 或弹幕源：tmdb=新密钥 或 danmaku=新地址，可以单独导入。");
+    lines.push("清空某一项：把值留空提交，例如 danmaku=");
+    facts.push({ label: "支持的写法", value: "key=value，用分号 / 逗号 / 换行分隔" });
+    facts.push({ label: "也支持", value: "服务器地址|API密钥，或 服务器地址|用户名|密码，或 JSON" });
+  } else if (key === "server") {
+    lines.push("Emby 的地址要带端口，例如 http://192.168.1.10:8096。");
+    lines.push("自签名 https 证书会被宿主直接拒绝（插件无法跳过校验），局域网请用 http。");
+    lines.push("改地址会重新登录一次，旧令牌随之失效。");
+    lines.push("粘贴：server=http://192.168.1.10:8096; token=你的API密钥");
+  } else if (key === "account") {
+    lines.push("用户名与密码只在这一步用：插件拿它去 /Users/AuthenticateByName 换一个访问令牌。");
+    lines.push("密码不会写进本机，也不会写进插件文件；文件里只有令牌，且由宿主加密保存。");
+    lines.push("换账号：把 user 与 password 一起重新粘贴一次。");
+    lines.push("粘贴：server=http://192.168.1.10:8096; user=用户名; password=密码");
+  } else if (key === "token") {
+    lines.push("API 密钥可以在 Emby 后台 → 设置 → API 密钥 里新建，适合不想把密码交给插件的情况。");
+    lines.push("密钥优先级高于账号密码：填了密钥就只用密钥登录。");
+    lines.push("粘贴：server=http://192.168.1.10:8096; token=你的API密钥");
+  } else if (key === "tmdb") {
+    lines.push("填了会用在详情页与首页：IMDb / 烂番茄评分、剧照、演职员、关键词。");
+    lines.push("不给也能播：只是少这些附加信息，Emby 自己的字段照常显示。");
+    lines.push("粘贴：tmdb=你的TMDB密钥（单独导入也可以，不需要重新登录）");
+  } else if (key === "danmaku") {
+    lines.push("留空就用内置的两台公共弹幕服务器，插件会自动探活，坏的自动换下一台。");
+    lines.push("想用自建的 danmu_api：填它的地址，例如 https://dm.example.com/654321。");
+    lines.push("粘贴：danmaku=https://dm.example.com/654321（单独导入，不需要重新登录）");
+  }
+  const detail: WorkDetail = {
+    card,
+    description: lines.join("\n\n"),
+    facts,
+    score_from: "MyEmby",
+  };
+  if (key === "how") {
+    detail.keywords = ["导入 Cookie", "一次填完", "TMDB", "弹幕源"];
+  }
+  return detail;
+}
+
 export async function detail(variantID: string): Promise<WorkDetail> {
+  if (text(variantID).indexOf("cfg|") === 0) return setupDetail(text(variantID).slice(4));
   const auth = await ensureAuth();
   const ref = parseVariant(variantID);
   const item = await getItem(auth, ref.kind === "season" ? ref.seriesId : ref.itemId);
@@ -1957,39 +2364,23 @@ export async function detail(variantID: string): Promise<WorkDetail> {
   // cast portraits, the words a title is filed under and a few 剧照. No key
   // means no extras, never an error, and Emby's own overview always wins when
   // it has one.
-  let meta = emptyTmdbMeta();
-  try {
-    meta = await tmdbMetaOf(item);
-  } catch (err) {
-    meta = emptyTmdbMeta();
-  }
-  // 豆瓣 runs beside TMDB, not instead of it: TMDB is the structure (poster,
-  // stills, keywords in the server's language), 豆瓣 is the Chinese half. It
-  // never fails a page — no network, a captcha page or a miss all read as "".
-  let chinese = emptyDoubanMeta();
-  try {
-    chinese = await doubanMetaOf(item);
-  } catch (err) {
-    chinese = emptyDoubanMeta();
-  }
-  // IMDb and 烂番茄 run beside both: they answer a different question ("is it
-  // any good, by the two indexes the rest of the world quotes").
-  let scores = emptyScoreMeta();
-  try {
-    scores = await scoreMetaOf(item);
-  } catch (err) {
-    scores = emptyScoreMeta();
-  }
+  // Four independent lookups, one round trip. Awaiting them in series stacked
+  // four 12 s timeouts on a slow night and could blow the host's 25 s hook
+  // budget; Promise.all keeps the worst case at the slowest single source.
+  const [meta, chinese, scores, recommendations] = await Promise.all([
+    tmdbMetaOf(item).catch(() => emptyTmdbMeta()),
+    // 豆瓣 runs beside TMDB, not instead of it: TMDB is the structure (poster,
+    // stills, keywords in the server's language), 豆瓣 is the Chinese half.
+    doubanMetaOf(item).catch(() => emptyDoubanMeta()),
+    // IMDb and 烂番茄 answer a different question ("is it any good, by the two
+    // indexes the rest of the world quotes").
+    scoreMetaOf(item).catch(() => emptyScoreMeta()),
+    embyRecommendations(auth, item.Id).catch(() => [] as CatalogCard[]),
+  ]);
   if (!meta.empty) {
     if (!description && meta.overview) description = meta.overview;
     if (card.poster_url === "" && meta.poster) card.poster_url = meta.poster;
     if (card.backdrop_url === "" && meta.backdrop) card.backdrop_url = meta.backdrop;
-  }
-  let recommendations: CatalogCard[] = [];
-  try {
-    recommendations = await embyRecommendations(auth, item.Id);
-  } catch (err) {
-    recommendations = [];
   }
 
   // The Chinese half first: a title the server only knows in English gets the
@@ -2999,7 +3390,7 @@ function tmdbCredential(): { key: string; source: string } {
   } catch (err) {
     // A host without the hook, or a malformed answer: fall back to the form.
   }
-  const own = text(setupValues()[SETUP_TMDB]);
+  const own = configValue(SETUP_TMDB);
   if (own) return { key: own, source: "plugin" };
   return { key: "", source: "" };
 }
@@ -3254,7 +3645,7 @@ function danmuSeed(index: number): string {
 // ordered list to try: the user's own server first, then the embedded ones,
 // with the last base that worked moved to the front.
 function danmakuConfigured(): string {
-  return text(setupValues()[SETUP_DANMAKU]).replace(/\/+$/, "");
+  return configValue(SETUP_DANMAKU).replace(/\/+$/, "");
 }
 
 function danmakuEmbedded(): string[] {
