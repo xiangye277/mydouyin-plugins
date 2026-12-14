@@ -1,8 +1,8 @@
 {
   "labelEn": "My Emby",
   "author": "xiangye277",
-  "description": "把你自己搭的 Emby 媒体库接进 MyDouyin：按库浏览、继续观看、接下来、收藏与全库搜索，原片直连本机解码，也能用一句话在库里找片",
-  "descriptionEn": "Bring your own Emby server into MyDouyin: per-library browsing, resume, next up, favorites, library-wide search, AI-style title finding, and direct play with local decoding",
+  "description": "把你自己搭的 Emby 媒体库接进 MyDouyin：按库浏览、继续观看、收藏与全库搜索，原片直连本机解码；详情页与首页按设计稿重排，布局可自行编排，豆瓣与 IMDb、烂番茄评分和弹幕一并带上",
+  "descriptionEn": "Bring your own Emby server into MyDouyin: per-library browsing, resume, favorites, library-wide search, and direct play with local decoding; the detail page and home follow the design, the home can be arranged, and Douban, IMDb, Rotten Tomatoes scores come along with danmaku",
   "tags": [
     "Emby",
     "私有媒体库",

@@ -62,8 +62,10 @@ interface EmbyUserData {
 
 interface EmbyPerson {
   Name?: string;
+  Id?: string;
   Role?: string;
   Type?: string;
+  PrimaryImageTag?: string;
 }
 
 interface EmbyStream {
@@ -206,7 +208,10 @@ interface ShelfDef {
   title: string;
   subtitle?: string;
   more?: string;
-  load: () => Promise<EmbyItem[]>;
+  // cards, when set, is a block whose content is already CatalogCards: 热门人物
+  // is counted from several titles, not loaded from one query.
+  cards?: CatalogCard[];
+  load?: () => Promise<EmbyItem[]>;
 }
 
 const DEVICE_PROFILE = {
@@ -1386,6 +1391,86 @@ export async function authStatus(): Promise<AuthInfo> {
   return { signed_in: true, user_id: auth.userId, nickname };
 }
 
+const PEOPLE_TTL_MS = 12 * 60 * 60 * 1000;
+const PEOPLE_KV = "people:v1:";
+
+// popularPeople counts the names the library already carries. Two passes — what
+// people rate highly, and what arrived lately — so the list is "who this library
+// is about" rather than "who is in the ten newest films".
+async function popularPeople(auth: EmbyAuth): Promise<CatalogCard[]> {
+  const cacheKey = PEOPLE_KV + auth.server + "|" + auth.userId;
+  try {
+    if (typeof host.kvGet === "function") {
+      const raw = host.kvGet(cacheKey);
+      if (raw) {
+        const hit = JSON.parse(raw) as { at?: number; cards?: CatalogCard[] };
+        if (hit && hit.at && hit.cards && host.nowMillis() - hit.at < PEOPLE_TTL_MS) {
+          return hit.cards;
+        }
+      }
+    }
+  } catch (err) {
+    // A cache that cannot be read is not a reason to skip the block.
+  }
+
+  const passes = [
+    { sortBy: "CommunityRating", sortOrder: "Descending", filters: undefined as string[] | undefined },
+    { sortBy: "DateCreated", sortOrder: "Descending", filters: undefined as string[] | undefined },
+  ];
+  const tally = new Map<string, { name: string; id: string; tag: string; count: number }>();
+  for (const pass of passes) {
+    const page = await queryItems(auth, {
+      recursive: true,
+      includeTypes: ["Movie", "Series"],
+      sortBy: pass.sortBy,
+      sortOrder: pass.sortOrder as "Descending",
+      filters: pass.filters as never,
+      limit: 40,
+    });
+    for (const item of page.Items || []) {
+      for (const person of item.People || []) {
+        const name = text(person.Name);
+        const id = text(person.Id);
+        if (!name || !id) continue;
+        // Only faces: a person without an image is a name, and this block is
+        // about faces.
+        const tag = text(person.PrimaryImageTag);
+        if (!tag) continue;
+        const seen = tally.get(id);
+        if (seen) {
+          seen.count++;
+        } else {
+          tally.set(id, { name, id, tag, count: 1 });
+        }
+      }
+    }
+  }
+  const ranked = Array.from(tally.values()).sort((a, b) => b.count - a.count).slice(0, 16);
+  if (ranked.length === 0) return [];
+  const cards: CatalogCard[] = ranked.map((p) => ({
+    id: "person:" + p.id,
+    title: p.name,
+    remarks: p.count + " 部作品",
+    poster_url:
+      auth.server +
+      "/Items/" +
+      encodeURIComponent(p.id) +
+      "/Images/Primary?maxHeight=240&quality=90&tag=" +
+      encodeURIComponent(p.tag) +
+      "&api_key=" +
+      encodeURIComponent(auth.token),
+    playable: false,
+  }));
+  try {
+    if (typeof host.kvSet === "function") {
+      host.kvSet(cacheKey, JSON.stringify({ at: host.nowMillis(), cards }));
+    }
+  } catch (err) {
+    // Not caching only costs a second pass next time.
+  }
+  return cards;
+}
+
 export async function homeFeed(_cursor: string): Promise<HomeFeed> {
   const auth = await ensureAuth();
   // Each shelf says which carrier the window should draw it in — a hero for
@@ -1427,21 +1512,6 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
           auth,
           "/Users/" + encodeURIComponent(auth.userId) + "/Items/Resume",
           { Limit: 14, MediaTypes: "Video", Fields: ITEM_FIELDS, EnableImageTypes: "Primary,Backdrop,Thumb" },
-          "GET"
-        );
-        return resp.Items || [];
-      },
-    },
-    {
-      id: "nextup",
-      type: "list",
-      title: "接下来",
-      subtitle: "剧集还没看的下一集",
-      load: async () => {
-        const resp = await apiJSON<{ Items?: EmbyItem[] }>(
-          auth,
-          "/Shows/NextUp",
-          { UserId: auth.userId, Limit: 12, Fields: ITEM_FIELDS, EnableImageTypes: "Primary,Backdrop,Thumb" },
           "GET"
         );
         return resp.Items || [];
@@ -1584,6 +1654,26 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
     },
   ];
 
+  // 热门人物 is built here rather than asked of /Persons: this server's people
+  // query answers 503 QUERY_TIMEOUT for every shape of it (bare, limited, by
+  // user, with images, with a search term), so the list is counted from the
+  // People arrays the items already carry. It is the same names either way.
+  let people: CatalogCard[] = [];
+  try {
+    people = await popularPeople(auth);
+  } catch (err) {
+    people = [];
+  }
+  if (people.length >= 4) {
+    shelves.splice(3, 0, {
+      id: "people",
+      type: "people",
+      title: "热门人物",
+      subtitle: "库里出现最多的演员与导演",
+      cards: people,
+    });
+  }
+
   if (!viewCache || viewCache.views.length === 0) {
     try {
       await dynamicChannels();
@@ -1616,8 +1706,11 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
   let firstError: Error | null = null;
   const results = await Promise.all(
     shelves.map(async (shelf) => {
+      // A shelf that brought its own cards has nothing to load; it is already
+      // what the block draws.
+      if (shelf.cards && shelf.cards.length > 0) return { shelf, items: [] as EmbyItem[] };
       try {
-        const items = await shelf.load();
+        const items = shelf.load ? await shelf.load() : [];
         return { shelf, items };
       } catch (err) {
         if (!firstError) firstError = err instanceof Error ? err : new Error(String(err));
@@ -1628,6 +1721,18 @@ export async function homeFeed(_cursor: string): Promise<HomeFeed> {
 
   const sections: FeedSection[] = [];
   for (const result of results) {
+    if (result.shelf.cards && result.shelf.cards.length > 0) {
+      const section: FeedSection = {
+        id: result.shelf.id,
+        type: result.shelf.type,
+        title: result.shelf.title,
+        subtitle: result.shelf.subtitle,
+        cards: result.shelf.cards,
+      };
+      if (result.shelf.more) section.more = result.shelf.more;
+      sections.push(section);
+      continue;
+    }
     if (result.items.length === 0) continue;
     const shown = result.items.slice(0, result.shelf.type === "hero" ? 8 : 20);
     if (result.shelf.type !== "hero") await prefetchCounts(auth, shown);
