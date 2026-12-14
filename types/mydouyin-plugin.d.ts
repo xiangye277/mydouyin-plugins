@@ -365,5 +365,12 @@ export interface PluginHooks {
 	aiSearch?(prompt: string, emitDelta?: (chunk: string) => void): Promise<AISearchResult>;
 	authStatus?(): Promise<AuthInfo>;
 	importCookie?(raw: string): Promise<void> | void;
+	/**
+	 * connect runs the connection form the host renders from manifest.setup.
+	 * Throw to show the message in the form; the host writes the submitted
+	 * values only when this resolves. Read them back with host.setup() and
+	 * keep derived secrets (a token) with host.setupSave().
+	 */
+	connect?(values: Record<string, string>): Promise<void> | void;
 	logout?(): Promise<void> | void;
 }
